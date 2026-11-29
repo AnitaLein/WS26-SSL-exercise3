@@ -1,0 +1,86 @@
+# first test: anticipate the ball's y position when shot and move there
+        
+    target_y = ball.y_m
+    if ball.vx_mps is not None and abs(ball.vx_mps) > 0.1:
+        t = (robot.x_m - ball.x_m) / ball.vx_mps
+        if t > 0:
+            target_y = ball.y_m + ball.vy_mps * t
+    target_y = float(np.clip(target_y, -2.9, 2.9))
+    dy = target_y - robot.y_m
+    vy = 0.0 if abs(dy) < DEADBAND else float(np.clip(K_P * dy, -MAX_V, MAX_V))
+    
+    results:
+
+    Scenario        			|    N | Intrcpt | Deflect | Through |  OoA | Crash |  Avg T
+    ----------------------------------------------------------------------------
+    straight        	|  100 |   99.0% |    1.0% |    0.0% |    0 |     0 |  1.19s
+    diagonal        	|  100 |    0.0% |    0.0% |  100.0% |    0 |     0 |    -  
+    fake_dribble   		|  100 |   37.0% |   20.0% |   43.0% |    0 |     0 |  1.35s
+    lead_pass       	|  100 |   51.0% |   15.0% |   34.0% |    0 |     0 |  1.34s
+    endurance_60s   	|  170 |   53.5% |    9.4% |   32.9% |    0 |     0 |    -  
+
+
+# second test: calculate the line between the ball and the striker and position on it
+        
+    striker = state.robots_blue.get(1)
+    dx = striker.x_m - ball.x_m
+    dy = striker.y_m - ball.y_m
+
+    s = (1.3 - ball.x_m) / dx # 1.3 is the targeted x-axis to stay inside the interceptor zone
+
+    target_x = ball.x_m + s * dx
+    target_y = ball.y_m + s * dy
+
+    vx = target_x - robot.x_m
+    vy = target_y - robot.y_m
+    """
+    Scenario        |    N | Intrcpt | Deflect | Through |  OoA | Crash |  Avg T
+    ----------------------------------------------------------------------------
+    straight        |  100 |   86.0% |    2.0% |    7.0% |    0 |     0 |  2.19s
+    diagonal        |  100 |   94.0% |    5.0% |    1.0% |    0 |     0 |  1.96s
+    fake_dribble    |  100 |   79.0% |    4.0% |   17.0% |    0 |     0 |  2.15s
+    lead_pass       |  100 |    5.0% |    0.0% |   95.0% |    0 |     0 |  2.80s
+    endurance_60s   |  157 |    4.5% |    1.9% |   86.0% |    1 |     0 |    -  
+    
+    -> works fine for the more static tests, fails in the lead_pass 
+
+# third test: three-phase strategy (passer heading -> ball trajectory -> ball-striker line)
+
+    - Phase 1a (ball at passer, not moving): block the ray along the passer's heading
+    at x = 1.3 (BLOCKING_LINE_X)
+    - Phase 1b (fallback while ball is still): block the line ball -> striker at x = 1.3
+    - Phase 2 (ball moving towards striker side for >= 3 frames, speed > 0.5 m/s):
+    sample the ball path inside the zone, pick the point closest to the striker that the
+    robot reaches before the ball (constant ball speed, MAX_SPEED 2.0 m/s + 0.2 s reaction time);
+    if none is reachable, pick the point with the smallest delay
+    - Fallback (ball already passed): follow the ball's y inside the zone
+    - 2D P-controller (gain 3.0), speed capped by vector length, 0.2 m margin to zone border
+
+    Results:
+    Scenario        |    N | Intrcpt | Deflect | Through |  OoA | Crash |  Avg T
+    ----------------------------------------------------------------------------
+    straight        |  100 |   95.0% |    0.0% |    0.0% |    0 |     0 |  1.98s
+    diagonal        |  100 |    0.0% |    0.0% |  100.0% |    0 |     0 |    -
+    fake_dribble    |  100 |   90.0% |   10.0% |    0.0% |   11 |     0 |  1.76s
+    lead_pass       |  100 |   75.0% |   19.0% |    6.0% |    0 |     0 |  1.79s
+    endurance_60s   |  143 |   44.1% |   30.8% |   20.3% |    1 |     0 |    -
+
+    -> trajectory phase fixes lead_pass (5% -> 75%) and endurance (4.5% -> 44.1%) compared to test 2
+    -> diagonal fails completely (94% -> 0%): the benchmark passer never turns (theta = 0) and the
+    pass is set directly as ball velocity, so the heading phase sends the robot to the wrong side
+    during the 2.5 s preparation time and it cannot recover
+    -> high deflect rate in endurance (30.8%) and lead_pass (19%): robot reaches the ball but does
+    not hold it -> dribbler needed
+    -> 11 out-of-area events in fake_dribble: probably overshoot near the zone border (to check)
+    -> next: disable heading phase, keep ball-striker line while the ball is still
+
+# fourth test:
+
+    results:
+    Scenario        |    N | Intrcpt | Deflect | Through |  OoA | Crash |  Avg T
+    ----------------------------------------------------------------------------
+    straight        |  100 |   94.0% |    1.0% |    0.0% |    0 |     0 |  1.98s
+    diagonal        |  100 |   96.0% |    4.0% |    0.0% |    0 |     0 |  1.95s
+    fake_dribble    |  100 |   93.0% |    7.0% |    0.0% |    0 |     0 |  1.75s
+    lead_pass       |  100 |   63.0% |   17.0% |   20.0% |    0 |     0 |  1.87s
+    endurance_60s   |  142 |   43.0% |   31.7% |   20.4% |    1 |     0 |    -  
