@@ -45,8 +45,8 @@ class InterceptorStrategy(GoalkeeperStrategy):
         # Replace this with your own strategy logic.
         
         # first test: anticipate the ball's y position when shot and move there
-        """ 
-        target_y = ball.y_m
+        
+        """ target_y = ball.y_m
         if ball.vx_mps is not None and abs(ball.vx_mps) > 0.1:
             t = (robot.x_m - ball.x_m) / ball.vx_mps
             if t > 0:
@@ -66,16 +66,37 @@ class InterceptorStrategy(GoalkeeperStrategy):
         """
 
         # second test: calculate the line between the ball and the striker and position on it
+        
+        # ball bei (x: - 2 & y: 0)
+        # striker bei (x: 2 & y: 1)
+        # robot bei (x: 0 & y: 0)
+        # dx = 2 - (-2) = 4
+        # dy = 1 - 0 = 1
+        # s = (1.3 - (-2)) / 4 = 3.3/4 = 0.825
+        # target_x = (-2) + 0.825 * 4 = 1.3
+        # target_y = 0 + 0.825 * 1 = 0.825
+        # vx = 0 - 1.3 = -1.3
+        # vy = 0 - 0.825 = -0.825
+        
         striker = state.robots_blue.get(1)
         dx = striker.x_m - ball.x_m
         dy = striker.y_m - ball.y_m
+
+        s = (1.3 - ball.x_m) / dx
+
+        target_x = ball.x_m + s * dx
+        target_y = ball.y_m + s * dy
+
+        vx = target_x - robot.x_m
+        vy = target_y - robot.y_m
+
         # achse ausrechnen
         # schnittpunkt der achse mit vertikaler achse auf x-level kurz vor ende der zone ausrechnen
         # dort hinpositionieren
 
         return {
             robot_id: RobotIntent(
-                vx_mps=0,
+                vx_mps = vx,
                 vy_mps = vy,
                 angular_velocity_rad_s=0.0,
             )
