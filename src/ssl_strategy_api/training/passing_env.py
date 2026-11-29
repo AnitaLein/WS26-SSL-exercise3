@@ -1,162 +1,150 @@
-import numpy as np
 import math
+
 import gymnasium as gym
+import numpy as np
 from gymnasium import spaces
-from ssl_strategy_api.run_demos.run_rsoccer_exercise2 import (
-    BLUE_ROBOT_ID, EPISODE_TIME_LIMIT_SECONDS, SIMULATION_STEP_SECONDS, Exercise3Env,
-)
-from ssl_strategy_api.strategies.scripted_obstacle import ScriptedObstacleStrategy
+
 from ssl_strategy_api.adapters.rsoccer import to_rsoccer_commands
-from ssl_strategy_api.helpers import TerminationReason
-from ssl_strategy_api.strategies.passing_features import OBS_DIM, build_obs, action_to_intent
-from ssl_strategy_api.helpers import SCENARIOS
+from ssl_strategy_api.run_demos.run_rsoccer_exercise3 import Exercise3Env
+from ssl_strategy_api.strategies.passing_features import OBS_DIM, build_obs, ACT_DIM, \
+    STRIKER_AREA_LEFT, STRIKER_AREA_RIGHT, MAX_Y, MIN_Y, PASSER_AREA_RIGHT, PASSER_AREA_LEFT, PASSER_ID, INTERCEPTOR_ID, \
+    passer_intent, striker_intent
 
 ZONE_START_M = 0.35     # penalty starts below this distance between robot centres
 CONTACT_M = 0.18        # collision distance
+STRIKER_ID = 1
+PASS_COMPLETED_REASON = "PASS COMPLETED"
 
 class PassingEnv(gym.Env):
     """ translates between SB3 (gymnasium) and Exercise3Env """
 
-    def __init__(self, 
-                    n_obstacles=5,
-                    obstacle_speed=0.0,
-                    difficulty=1,
-                    action_repeat=4,
-                    failure_penalty=10.0,
-                    enemy_zone_penalty=0.0,
-                    crash_penalty=10,
-                    scenario=None,
-                    render_mode=None
-                    ):
-        if scenario is None:
-            self.inner = Exercise3Env(
-            n_random_obstacles=n_obstacles,
-            max_obstacle_speed_mps=obstacle_speed,
-            difficulty=difficulty,
-            render_mode=render_mode,
-        )
-        else:
-            fixed = SCENARIOS[scenario]
-            self.inner = Exercise3Env(
-                obstacles=fixed.obstacles,
-                target=fixed.target,
-                blue_start=fixed.blue_start,
-                render_mode=render_mode,
-            )
+    def __init__(self,
+                 yellow_strategy,
+                 action_repeat=1,
+                 render_mode=None
+                ):
+        self.inner = Exercise3Env(render_mode=render_mode)
 
-        self.yellow = ScriptedObstacleStrategy()
-        self.action_space = spaces.Box(-1.0, 1.0, shape=(2,), dtype=np.float32)
+        self.yellow = yellow_strategy
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
         self.observation_space = spaces.Box(-math.inf, math.inf, shape=(OBS_DIM,), dtype=np.float32)
-        self.max_steps = 1200
+        self.max_steps = 250
         self.action_repeat = action_repeat
-        self.failure_penalty = failure_penalty
-        self.enemy_zone_penalty = enemy_zone_penalty
-        self.crash_penalty = crash_penalty
+        self.prev_ball_to_striker = None
+        self.prev_ball_x = None
+        self.ball_area = "PASSER"
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         state, _ = self.inner.reset(seed=seed)
-        self.yellow.set_obstacles(self.inner.obstacles)
+        self.yellow.reset()
         self.state = state
         self.steps = 0
-        self.prev_distance = self._distance_to_target(state)
-        return build_obs(state, self.inner.target), {}
+        self.prev_ball_to_striker = None
+        self.prev_ball_x = None
+        self.ball_area = "PASSER"
+        return build_obs(state), {}
 
     def _sim_step(self, action):
         self.steps += 1
-        blue_intent = {BLUE_ROBOT_ID: action_to_intent(action)}
-        yellow_intent = self.yellow.decide(self.state, self.inner.yellow_config)
-        commands = to_rsoccer_commands(self.state, self.inner.blue_config, blue_intent)
-        commands += (to_rsoccer_commands(self.state, self.inner.yellow_config, yellow_intent))
+        interceptor_intent = self.yellow.decide(self.state, self.inner.interceptor_config)
+        commands = to_rsoccer_commands(self.state, self.inner.passer_config, passer_intent(action))
+        commands += to_rsoccer_commands(self.state, self.inner.striker_config, striker_intent(action, self.state))
+        commands += (to_rsoccer_commands(self.state, self.inner.interceptor_config, interceptor_intent))
         state, _, done, _, _ = self.inner.step(commands)
-        reason = self.inner.termination_reason
-        reward = self._reward(state, reason)
+        reason = self.inner.reason
         terminated = done
         truncated = not done and self.steps >= self.max_steps
-        info = {"is_success": reason == TerminationReason.TARGET_REACHED}
+        striker = state.robots_blue.get(STRIKER_ID)
+        pass_completed = bool(striker and striker.infrared)
+        if pass_completed:
+            terminated = True
+            truncated = False
+            reason = PASS_COMPLETED_REASON
+        info = {"is_success": reason == PASS_COMPLETED_REASON}
+        reward = self._reward(state, terminated, truncated, info)
         self.state = state
-        
+
         return reward, terminated, truncated, reason
 
     def step(self, action):
         """ one decision of the agent: hold the action for several simulation steps """
         total_reward = 0.0
+        terminated = False
+        truncated = False
+        reason = None
         for _ in range(self.action_repeat):
             reward, terminated, truncated, reason = self._sim_step(action)
             total_reward += reward
             if terminated or truncated:      # episode over
                 break
-        info = {"is_success": reason == TerminationReason.TARGET_REACHED}
-        return build_obs(self.state, self.inner.target), total_reward, terminated, truncated, info
+        info = {"is_success": reason == PASS_COMPLETED_REASON}
+        return build_obs(self.state), total_reward, terminated, truncated, info
 
-    def _reward_intercept(self, state, reason):
-        new_distance = self._distance_to_target(state)
-        reward = self.prev_distance - new_distance # progress
-        self.prev_distance = new_distance
-        if reason == TerminationReason.TARGET_REACHED:
-            seconds_left = EPISODE_TIME_LIMIT_SECONDS - self.steps * SIMULATION_STEP_SECONDS
-            reward += 10.0 + seconds_left / 3 # target reached
-        elif reason == TerminationReason.COLLISION:
-            reward -= self.crash_penalty # collision
-        elif reason is not None:
-            reward -= self.failure_penalty # entered goal area, left the field
-        else:
-            reward -= self._zone_penalty(state)   # episode goes on: small penalty near enemies
-        return reward
-
-    def _reward_passing(self, state, reason):
-        new_distance = self._distance_to_target(state)
-        reward = self.prev_distance - new_distance # progress
-        self.prev_distance = new_distance
-        if reason == TerminationReason.TARGET_REACHED:
-            seconds_left = EPISODE_TIME_LIMIT_SECONDS - self.steps * SIMULATION_STEP_SECONDS
-            reward += 10.0 + seconds_left / 3 # target reached
-        elif reason == TerminationReason.COLLISION:
-            reward -= self.crash_penalty # collision
-        elif reason is not None:
-            reward -= self.failure_penalty # entered goal area, left the field
-        else:
-            reward -= self._zone_penalty(state)   # episode goes on: small penalty near enemies
-        return reward
-
-
-    def _zone_penalty(self, state):
-        """ grows linearly from 0 at ZONE_START_M to self.enemy_zone_penalty at contact """
-        robot = state.robots_blue[BLUE_ROBOT_ID]
-        distances = [math.hypot(o.x_m - robot.x_m, o.y_m - robot.y_m)
-                     for o in state.robots_yellow.values()]
-        if not distances or min(distances) >= ZONE_START_M:
+    def _out_of_area_penalty(self, robot, x_min: float, x_max: float, y_min: float, y_max: float) -> float:
+        """Smooth quadratic penalty proportional to how far a robot exceeds its assigned area."""
+        dx = max(0.0, x_min - robot.x_m, robot.x_m - x_max)
+        dy = max(0.0, y_min - robot.y_m, robot.y_m - y_max)
+        dist_outside = math.hypot(dx, dy)
+        if dist_outside == 0.0:
             return 0.0
-        depth = (ZONE_START_M - min(distances)) / (ZONE_START_M - CONTACT_M)
-        return self.enemy_zone_penalty * depth
+        return 0.5 + 2.0 * dist_outside  # immediate step penalty + distance gradient back inside
 
-    def _distance_to_target(self, state):
-        robot = state.robots_blue[BLUE_ROBOT_ID]
-        target = self.inner.target
-        return math.hypot(target[0] - robot.x_m, target[1] - robot.y_m)
+    def _reward(self, state, terminated: bool, truncated: bool, inner_info: dict) -> float:
+        passer = state.robots_blue.get(PASSER_ID)
+        striker = state.robots_blue.get(STRIKER_ID)
+        interceptor = state.robots_yellow.get(INTERCEPTOR_ID)
+        ball = state.ball
+
+        reward = -0.01  # small step penalty to encourage fast execution
+
+        # 1. Ball-to-striker progress shaping (main dense signal)
+        ball_to_striker = math.hypot(striker.x_m - ball.x_m, striker.y_m - ball.y_m)
+        progress = self.prev_ball_to_striker - ball_to_striker if self.prev_ball_to_striker is not None else 0.0
+        self.prev_ball_to_striker = ball_to_striker
+        reward += 5.0 * progress
+
+        ball_x_progress = self.prev_ball_x - ball.x_m if self.prev_ball_x is not None else 0.0
+        self.prev_ball_x = ball.x_m
+        reward += 5.0 * ball_x_progress
+
+        # 2. Aiming & lane-clearance shaping while passer holds the ball
+        if passer.infrared:
+            dx_s = striker.x_m - passer.x_m
+            dy_s = striker.y_m - passer.y_m
+            dist_s = max(math.hypot(dx_s, dy_s), 1e-6)
+
+            # Penalize kicking directly into a blocked passing lane
+            dx_i = interceptor.x_m - passer.x_m
+            dy_i = interceptor.y_m - passer.y_m
+            t = np.clip((dx_i * dx_s + dy_i * dy_s) / (dist_s ** 2), 0.0, 1.0)
+            lane_dist = math.hypot(dx_i - t * dx_s, dy_i - t * dy_s)
+            if lane_dist < 0.35:
+                reward -= 0.03 * (1.0 - lane_dist / 0.35)
+
+        # 3. Zone & Foul penalties (per simulation step, matching scoreboard rules)
+        reward -= self._out_of_area_penalty(passer, PASSER_AREA_LEFT, PASSER_AREA_RIGHT, MIN_Y, MAX_Y)
+        reward -= self._out_of_area_penalty(striker, STRIKER_AREA_LEFT, STRIKER_AREA_RIGHT, MIN_Y, MAX_Y)
+
+        # 4. ball leaves passer area & enters striker area
+        if ball.x_m > PASSER_AREA_RIGHT and self.ball_area == "PASSER":
+            reward += 8.0 * ball.vx_mps
+            self.ball_area = "INTERCEPTOR"
+            print("interceptor")
+        elif ball.x_m > STRIKER_AREA_LEFT and self.ball_area == "INTERCEPTOR":
+            reward += 20.0 * ball.vx_mps
+            self.ball_area = "STRIKER"
+            print("striker")
+
+        # 5. Terminal rewards & penalties
+        if striker.infrared:
+            # Pass completed! (Episode ends as soon as striker gains possession)
+            reward += 100.0
+        elif terminated:
+            # Intercepted, ball left field, entered goal area, ball stalled, or timeout
+            reward -= 0.0
+
+        return float(reward)
 
     def close(self):
         self.inner.close()
-
-
-if __name__ == "__main__":
-      
-    from stable_baselines3.common.env_checker import check_env
-
-    env = PassingEnv(n_obstacles=0)
-    obs, _ = env.reset(seed=1)
-
-    total = 0.0
-    while True:
-        robot = env.state.robots_blue[0]
-        tx, ty = env.inner.target
-        direction = np.array([tx - robot.x_m, ty - robot.y_m])
-        action = (direction / np.linalg.norm(direction)).astype(np.float32)
-
-        obs, reward, terminated, truncated, info = env.step(action)
-        total += reward
-        if terminated or truncated:
-            break
-
-    print(env.inner.termination_reason, env.steps, round(total, 2), info)
-    env.close()

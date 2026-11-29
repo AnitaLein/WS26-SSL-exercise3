@@ -1,19 +1,37 @@
 """Blue team strategies for Exercise 3: the passer and the striker."""
 import math
-from dataclasses import dataclass, field
-from typing import Mapping, Optional
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Mapping
+
+from stable_baselines3 import SAC
 
 from ssl_strategy_api import RobotIntent, TeamConfig, WorldState
+from ssl_strategy_api.strategies.passing_features import build_obs, striker_intent, passer_intent
 
 # Put your team name here. It is shown at the top of the evaluation window.
 TEAM_NAME = "Gradient Defenders"
+MODEL_PATH = Path(__file__).parents[0] / "passing_sac"
 
 @dataclass
 class Coordinator:
     phase: str = "APPROACH"
+    prev_prediction = None
+    model = SAC.load(MODEL_PATH)
+    prev_obs = None
 
     def reset(self) -> None:
         self.phase = "APPROACH"
+        self.prev_obs = None
+
+    def predict(self, obs):
+        if (obs == self.prev_obs).all():
+            return self.prev_prediction
+        else:
+            self.prev_obs = obs
+            self.prev_prediction = self.model.predict(obs, deterministic=True)
+            return self.prev_prediction
+
 coordinator = Coordinator()
 
 class PasserStrategy:
@@ -34,6 +52,8 @@ class PasserStrategy:
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         if coordinator.phase == "APPROACH":
             return self.approach(state, config)
+        elif coordinator.phase == "PASS":
+            return self.passing(state, config)
         else:
             return self.idle(config)
 
@@ -63,6 +83,11 @@ class PasserStrategy:
         passer_id = config.controlled_robot_ids[0]
         return {passer_id: RobotIntent()}
 
+    def passing(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
+        obs = build_obs(state)
+        action, _ = coordinator.predict(obs)
+        return passer_intent(action)
+
 
 class StrikerStrategy(PasserStrategy):
     """
@@ -77,8 +102,10 @@ class StrikerStrategy(PasserStrategy):
     """
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
-        if coordinator.phase == 0:
+        if coordinator.phase == "APPROACH":
             return self.approach(state, config)
+        elif coordinator.phase == "PASS":
+            return self.passing(state, config)
         else:
             return self.idle(config)
 
@@ -88,3 +115,8 @@ class StrikerStrategy(PasserStrategy):
     def idle(self, config: TeamConfig) -> Mapping[int, RobotIntent]:
         striker_id = config.controlled_robot_ids[0]
         return {striker_id: RobotIntent()}
+
+    def passing(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
+        obs = build_obs(state)
+        action, _ = coordinator.predict(obs)
+        return striker_intent(action, state)
