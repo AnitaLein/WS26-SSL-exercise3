@@ -10,9 +10,9 @@ from ssl_strategy_api.strategies.passing_features import build_obs, passer_inten
 
 # Put your team name here. It is shown at the top of the evaluation window.
 TEAM_NAME = "Gradient Defenders"
-MODEL_PATH = Path(__file__).parents[0] / "sac_with_interceptor3.zip"
+MODEL_PATH = Path(__file__).parents[0] / "sac_with_interceptor9.zip"
 
-STRIKER_AREA = (0.7, 3.5, -3.0, 3.0)  # Match your repo's Striker Area (x_min, x_max, y_min, y_max)
+STRIKER_AREA = (1.5, 3.5, -3.0, 3.0)  # Match your repo's Striker Area (x_min, x_max, y_min, y_max)
 PASSER_AREA = (-3.5, -1.5, -3.0, 3.0)
 PASSER_ID = 0
 INTERCEPTOR_ID = 1
@@ -69,7 +69,7 @@ def _clip_vel_to_passer_area(
         vy = 0.0
     elif y > y_max:
         vy = min(vy, -recovery_speed)
-    elif y >= y_max  and vy > 0.0:
+    elif y >= y_max and vy > 0.0:
         vy = 0.0
 
     return vx, vy
@@ -384,9 +384,9 @@ class StrikerStrategy:
         return max(state.robots_yellow.values(), key=lambda r: r.x_m)
 
     def _evade_interceptor_vel(
-        self, state: WorldState, striker, target_x: float, target_y: float
+        self, state: WorldState, striker, target_x: float = 0.0, target_y: float = 0.0
     ) -> tuple[float, float]:
-        """Keep a buffer away from the interceptor and sidestep to open space."""
+        """Quickly break away laterally and radially from a nearby interceptor."""
         opp = self._get_interceptor(state)
         if opp is None:
             return 0.0, 0.0
@@ -394,38 +394,45 @@ class StrikerStrategy:
         to_opp_x = opp.x_m - striker.x_m
         to_opp_y = opp.y_m - striker.y_m
         opp_dist = math.hypot(to_opp_x, to_opp_y)
-        if opp_dist > self.evade_radius_m or opp_dist < 1e-5:
+
+        effective_radius = max(self.evade_radius_m, 1.25)
+        if opp_dist > effective_radius or opp_dist < 1e-5:
             return 0.0, 0.0
 
         x_min, x_max, y_min, y_max = self.striker_area
-        margin = 0.22
+        margin = 0.20
 
-        up_y = striker.y_m + 0.5
-        down_y = striker.y_m - 0.5
-        up_ok = (y_min + margin) <= up_y <= (y_max - margin)
-        down_ok = (y_min + margin) <= down_y <= (y_max - margin)
+        # Evaluate both up and down sidesteps, picking whichever has more room and more clearance from opp
+        best_lat_x, best_lat_y = 0.0, 0.0
+        best_lat_score = -math.inf
 
-        up_opp_dist = math.hypot(opp.x_m - striker.x_m, opp.y_m - up_y)
-        down_opp_dist = math.hypot(opp.x_m - striker.x_m, opp.y_m - down_y)
+        for step_y in (0.75, -0.75):
+            cand_y = striker.y_m + step_y
+            in_y = (y_min + margin) <= cand_y <= (y_max - margin)
+            d_opp = math.hypot(opp.x_m - striker.x_m, opp.y_m - cand_y)
+            bound_penalty = 0.0 if in_y else -2.0
+            score = d_opp + bound_penalty
+            if score > best_lat_score:
+                best_lat_score = score
+                best_lat_x = 0.0
+                best_lat_y = 1.0 if step_y > 0 else -1.0
 
-        if up_ok and (not down_ok or up_opp_dist >= down_opp_dist):
-            lat_x, lat_y = 0.0, 1.0
-        elif down_ok:
-            lat_x, lat_y = 0.0, -1.0
-        else:
-            lat_x = 1.0 if opp.x_m <= striker.x_m else -1.0
-            lat_y = 0.0
+        if best_lat_y == 0.0:
+            best_lat_x = 1.0 if opp.x_m <= striker.x_m else -1.0
 
-        away_x, away_y = -to_opp_x / opp_dist, -to_opp_y / opp_dist
-        blend_x = 0.65 * lat_x + 0.35 * away_x
-        blend_y = 0.65 * lat_y + 0.35 * away_y
+        away_x = -to_opp_x / opp_dist
+        away_y = -to_opp_y / opp_dist
+
+        # Favor lateral escape so the striker clears the interceptor's lane quickly
+        blend_x = 0.75 * best_lat_x + 0.25 * away_x
+        blend_y = 0.75 * best_lat_y + 0.25 * away_y
         norm = max(math.hypot(blend_x, blend_y), 1e-6)
         blend_x, blend_y = blend_x / norm, blend_y / norm
 
-        urgency = (self.evade_radius_m - opp_dist) / self.evade_radius_m
-        evade_speed = self.max_move_speed_mps * (0.55 + 0.45 * urgency)
+        urgency = min(1.0, max(0.0, (effective_radius - opp_dist) / effective_radius))
+        # Ramp up to full max_move_speed_mps when the interceptor is right on top of the striker
+        evade_speed = self.max_move_speed_mps * (0.70 + 0.30 * (urgency ** 0.7))
         return evade_speed * blend_x, evade_speed * blend_y
-
     def _best_goal_target(self, state: WorldState, striker) -> tuple[float, float]:
         """Pick the y-coordinate on the goal line furthest from the goalkeeper."""
         keeper = self._get_goalkeeper(state)
@@ -513,16 +520,31 @@ class StrikerStrategy:
                 dribbler=True,
             )
         }
-
-    def _ball_in_catch_zone(self, state: WorldState) -> bool:
-        """True once the ball is inside the striker area (or approaching it from a pass)."""
+    def _is_ball_kicked_toward_striker(self, state: WorldState, striker) -> bool:
+        """True as soon as the ball is kicked with meaningful speed toward the striker/right side."""
         ball = state.ball
         if ball is None:
             return False
-        x_min, x_max, y_min, y_max = self.striker_area
-        in_area = (x_min <= ball.x_m <= x_max) and (y_min <= ball.y_m <= y_max)
-        entering_area = (ball.x_m >= x_min - 0.50) and (ball.vx_mps > 0.25)
-        return in_area or entering_area
+
+        b_speed = math.hypot(ball.vx_mps, ball.vy_mps)
+        if b_speed < 0.65:
+            return False
+
+        # Ball moving forward toward striker's zone (x >= 0.7)
+        if ball.vx_mps > 0.25 and ball.x_m >= -3.5:
+            # Estimate where ball will be when reaching striker_area x_min (0.7)
+            x_min, _, y_min, y_max = self.striker_area
+            if ball.x_m < x_min:
+                dt_to_zone = (x_min - ball.x_m) / max(ball.vx_mps, 0.25)
+                if dt_to_zone <= 2.2:
+                    y_at_entry = ball.y_m + ball.vy_mps * dt_to_zone
+                    if (y_min - 0.6) <= y_at_entry <= (y_max + 0.6):
+                        return True
+            else:
+                return True
+
+        return False
+
 
     def _compute_intercept_point(self, state: WorldState, striker) -> tuple[float, float]:
         """
@@ -634,22 +656,122 @@ class StrikerStrategy:
             evade=True,
         )
 
+    def _clip_vel_to_area(
+        self,
+        x: float,
+        y: float,
+        vx: float,
+        vy: float,
+        area: tuple[float, float, float, float],
+        stop_margin: float = 0.12,
+        recovery_speed: float = 0.65,
+    ) -> tuple[float, float]:
+        """Keep the striker inside `area` and steer back inside if past a bound."""
+        x_min, x_max, y_min, y_max = area
+
+        if x < x_min:
+            vx = max(vx, recovery_speed)
+        elif x <= x_min + stop_margin and vx < 0.0:
+            vx = 0.0
+        elif x > x_max:
+            vx = min(vx, -recovery_speed)
+        elif x >= x_max - stop_margin and vx > 0.0:
+            vx = 0.0
+
+        if y < y_min:
+            vy = max(vy, recovery_speed)
+        elif y <= y_min + stop_margin and vy < 0.0:
+            vy = 0.0
+        elif y > y_max:
+            vy = min(vy, -recovery_speed)
+        elif y >= y_max - stop_margin and vy > 0.0:
+            vy = 0.0
+
+        return vx, vy
+
+    def _ball_in_catch_zone(self, state: WorldState, striker=None) -> bool:
+        """Chase/catch when the ball is in/near STRIKER_AREA or kicked toward it."""
+        ball = state.ball
+        if ball is None:
+            return False
+
+        x_min, x_max, y_min, y_max = self.striker_area
+        b_speed = math.hypot(ball.vx_mps, ball.vy_mps)
+
+        in_or_near_area = (x_min - 0.40 <= ball.x_m <= x_max + 0.20) and (
+            y_min <= ball.y_m <= y_max
+        )
+        kicked_forward = (b_speed > 0.45) and (ball.vx_mps > 0.20) and (ball.x_m >= -1.5)
+        close_to_striker = (
+            striker is not None
+            and math.hypot(ball.x_m - striker.x_m, ball.y_m - striker.y_m) < 1.40
+        )
+
+        return in_or_near_area or kicked_forward or close_to_striker
+
     def approach_ball(
         self, state: WorldState, striker, striker_id: int
     ) -> Mapping[int, RobotIntent]:
-        """Commit to intercepting the ball inside striker_area with full speed and dribbler active."""
-        tx, ty = self._compute_intercept_point(state, striker)
+        """Move briskly to intercept the ball inside STRIKER_AREA and trap it."""
+        ball = state.ball
+        if ball is None:
+            return {striker_id: RobotIntent()}
 
-        return self._drive_and_face(
-            striker=striker,
-            striker_id=striker_id,
-            target_x=tx,
-            target_y=ty,
-            face_x=tx,
-            face_y=ty,
-            dribbler=True,
-            evade=False,
+        x_min, x_max, y_min, y_max = self.striker_area
+        target_margin = 0.14
+
+        ball_dist = math.hypot(ball.x_m - striker.x_m, ball.y_m - striker.y_m)
+        b_speed = math.hypot(ball.vx_mps, ball.vy_mps)
+        kicked_live = b_speed > 0.45 and ball.vx_mps > 0.15
+
+        if kicked_live:
+            if ball.x_m < x_min + target_margin:
+                t_entry = (x_min + target_margin - ball.x_m) / max(ball.vx_mps, 0.15)
+                lookahead_s = min(0.65, max(0.0, t_entry))
+            else:
+                lookahead_s = min(0.15, ball_dist / max(b_speed, 1.2))
+
+            raw_gx = ball.x_m + ball.vx_mps * lookahead_s
+            raw_gy = ball.y_m + ball.vy_mps * lookahead_s
+        else:
+            raw_gx, raw_gy = ball.x_m, ball.y_m
+
+        goal_x = max(x_min + target_margin, min(x_max - target_margin, raw_gx))
+        goal_y = max(y_min + target_margin, min(y_max - target_margin, raw_gy))
+
+        dx = goal_x - striker.x_m
+        dy = goal_y - striker.y_m
+        distance = math.hypot(dx, dy)
+
+        if distance < 0.03:
+            vx, vy = 0.0, 0.0
+        else:
+            min_speed = 1.25 if kicked_live else 0.70
+            gain = 7.5 if kicked_live else 5.0
+            speed_approach = min(self.max_move_speed_mps, max(min_speed, gain * distance))
+            vx = speed_approach * (dx / distance)
+            vy = speed_approach * (dy / distance)
+
+        vx, vy = self._clip_vel_to_area(striker.x_m, striker.y_m, vx, vy, self.striker_area)
+
+        lead_s = 0.0 if ball_dist < 0.30 else 0.05
+        face_x = ball.x_m + ball.vx_mps * lead_s
+        face_y = ball.y_m + ball.vy_mps * lead_s
+        target_angle = math.atan2(face_y - striker.y_m, face_x - striker.x_m)
+        angle_error = math.atan2(
+            math.sin(target_angle - striker.heading_rad),
+            math.cos(target_angle - striker.heading_rad),
         )
+
+        return {
+            striker_id: RobotIntent(
+                vx_mps=vx,
+                vy_mps=vy,
+                angular_velocity_rad_s=max(-4.5, min(4.5, 5.5 * angle_error)),
+                kick_speed_mps=0.0,
+                dribbler=True,
+            )
+        }
 
     def _drive_and_face(
         self,

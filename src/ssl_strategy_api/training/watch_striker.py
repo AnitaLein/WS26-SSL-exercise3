@@ -2,8 +2,12 @@ import argparse
 import time
 
 from stable_baselines3 import SAC
-from train_striker_v3 import StrikerShootingEnv
+from striker_env import StrikerEnv
+from pathlib import Path
 
+DEFAULT_MODEL_PATH = (
+    Path(__file__).resolve().parents[1] / "strategies" / "sac_striker_shooter.zip"
+)
 
 def watch(
     model_path: str = "sac_striker_shooter.zip",
@@ -12,7 +16,7 @@ def watch(
     max_steps: int = 60,
     seed: int = 0,
 ) -> None:
-    env = StrikerShootingEnv(
+    env = StrikerEnv(
         yellow_strategy=None,
         action_repeat=1,
         max_steps=max_steps,
@@ -51,7 +55,12 @@ def watch(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Watch the trained SAC striker shoot with a spawned ball")
-    parser.add_argument("--model", type=str, default="models/best_striker/best_model.zip", help="Path to saved SAC .zip model")
+    parser.add_argument(
+    "--model",
+    type=str,
+    default=str(DEFAULT_MODEL_PATH),
+    help="Path to trained SAC model",
+)
     parser.add_argument("--episodes", type=int, default=10, help="Number of episodes to watch")
     parser.add_argument("--fps", type=float, default=30.0, help="Playback frame rate (0 for uncapped)")
     parser.add_argument("--max-steps", type=int, default=60, help="Max steps per episode")
