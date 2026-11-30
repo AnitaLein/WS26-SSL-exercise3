@@ -1,88 +1,126 @@
-import numpy as np
 import math
-from ssl_strategy_api.models import TeamColor, TeamConfig, WorldState, FieldGeometry, RobotIntent
+import numpy as np
+from ssl_strategy_api.models import MAX_KICK_SPEED_MPS, RobotIntent, WorldState
 
 
-K_OBSTACLES = 5 # five nearest enemies get into the feature vector
-ENEMY_FEATURES = 6 # 5: position and speed, 6: direction, closeness and speed
-OBS_DIM = 11 + ENEMY_FEATURES * K_OBSTACLES # 11 features plus ENEMY_FEATURES for each nearest enemy
+ENEMY_FEATURES = 5  # rel_x_to_passer, rel_y_to_passer, vx, vy, dist_to_passer
+BASE_OBS_DIM = 21
+
 MAX_SPEED = 2.0
+FIELD_SCALE = 4.5
 PENALTY_LENGTH = 1.0
 PENALTY_WIDTH = 2.0
-FIELD_SCALE = 4.5
-NEAR_SCALE = 2.0
+GOAL_AREA_MARGIN = 0.25
 
-def build_obs(state: WorldState, target: tuple[float, float], robot_id=0):
-    """ convert a worldstate into the feature vector """
-    half_field_length = state.field.length_m / 2            # 4.5
-    half_field_width = state.field.width_m / 2              # 3
-    penalty_x_boundary = half_field_length - PENALTY_LENGTH # 3.5
-    penalty_y_boundary = PENALTY_WIDTH / 2                  # 1
-    
-    robot = state.robots_blue.get(robot_id)
-    dx = (target[0] - robot.x_m)
-    dy = (target[1] - robot.y_m)
-    distance = max(math.hypot(dx, dy), 1e-6)
+# Adjust these to match your repo's exact Passer Area and Striker Area coordinates
+PASSER_AREA_BOUNDS = (-3.5, -0.7, -3.0, 3.0)  # (x_min, x_max, y_min, y_max)
+PASSER_X_BOUNDS = (PASSER_AREA_BOUNDS[0], PASSER_AREA_BOUNDS[1])
 
-    features = np.zeros(OBS_DIM, dtype=np.float32)
+def _enemy_pass_line_stats(state: WorldState, passer, striker) -> tuple[float, float]:
+    """Returns (normalized_perp_dist, proj_t) of interceptor (id 0) for segment passer->striker."""
+    interceptor = state.robots_yellow.get(1)
+    if passer is None or striker is None or interceptor is None:
+        return 1.0, 0.5
 
-    features[0] = dx / distance # direction to target on x-axis
-    features[1] = dy / distance # direction to target on y-axis
-    features[2] = distance / FIELD_SCALE # distance to target
-    features[3] = robot.vx_mps / MAX_SPEED # robot's speed on x-axis                                                                                     
-    features[4] = robot.vy_mps / MAX_SPEED # robot's speed on y-axis                                                                                     
-    features[5] = (half_field_length - robot.x_m) / FIELD_SCALE   # distance to the right field end                                                      
-    features[6] = (robot.x_m + half_field_length) / FIELD_SCALE   # distance to the left  field end                                                       
-    features[7] = (half_field_width - robot.y_m) / FIELD_SCALE    # distance to the upper field end                                                      
-    features[8] = (robot.y_m + half_field_width) / FIELD_SCALE    # distance to the lower field end                                                      
-    features[9] = (max(penalty_x_boundary, robot.x_m) - robot.x_m) / NEAR_SCALE                             # distance to nearest point of goal area x-axis
-    features[10] = (max(-penalty_y_boundary, min(penalty_y_boundary, robot.y_m)) - robot.y_m) / NEAR_SCALE  # distance to nearest point of goal area y-axis
-    features[11:] = _obstacle_features(robot, state.robots_yellow.values())
+    ax, ay = passer.x_m, passer.y_m
+    bx, by = striker.x_m, striker.y_m
+    abx, aby = bx - ax, by - ay
+    ab_len_sq = abx * abx + aby * aby
+    if ab_len_sq < 1e-6:
+        return 1.0, 0.5
 
-    return features
+    apx, apy = interceptor.x_m - ax, interceptor.y_m - ay
+    t = max(0.0, min(1.0, (apx * abx + apy * aby) / ab_len_sq))
+    cx, cy = ax + t * abx, ay + t * aby
+    perp = math.hypot(interceptor.x_m - cx, interceptor.y_m - cy)
+    return min(perp, FIELD_SCALE) / FIELD_SCALE, float(t)
 
+def build_passer_obs(
+    state: WorldState,
+    passer_id: int = 0,
+    striker_id: int = 1,
+    passer_area_bounds: tuple[float, float, float, float] = PASSER_AREA_BOUNDS,
+) -> np.ndarray:
+    obs = np.zeros(OBS_DIM, dtype=np.float32)
+    passer = state.robots_blue.get(passer_id)
+    striker = state.robots_blue.get(striker_id)
 
-def _obstacle_features(robot, obstacles):
-    by_distance = sorted(
-        obstacles,
-        key=lambda o: math.hypot(o.x_m - robot.x_m, o.y_m - robot.y_m),
+    if passer is None:
+        return obs
+
+    px_min, px_max, py_min, py_max = passer_area_bounds
+
+    # Passer state
+    obs[0] = passer.x_m / FIELD_SCALE
+    obs[1] = passer.y_m / FIELD_SCALE
+    obs[2] = passer.vx_mps / MAX_SPEED
+    obs[3] = passer.vy_mps / MAX_SPEED
+    obs[4] = math.cos(passer.heading_rad)
+    obs[5] = math.sin(passer.heading_rad)
+    obs[6] = 1.0 if passer.infrared else 0.0
+
+    # Ball state relative to passer
+    if state.ball is not None:
+        obs[7] = (state.ball.x_m - passer.x_m) / FIELD_SCALE
+        obs[8] = (state.ball.y_m - passer.y_m) / FIELD_SCALE
+        obs[9] = state.ball.vx_mps / MAX_SPEED
+        obs[10] = state.ball.vy_mps / MAX_SPEED
+
+    # Striker relative position, distance, and velocity
+    if striker is not None:
+        s_dx = striker.x_m - passer.x_m
+        s_dy = striker.y_m - passer.y_m
+        s_dist = math.hypot(s_dx, s_dy)
+
+        obs[11] = s_dx / FIELD_SCALE
+        obs[12] = s_dy / FIELD_SCALE
+        obs[13] = s_dist / FIELD_SCALE
+        obs[14] = striker.vx_mps / MAX_SPEED
+        obs[15] = striker.vy_mps / MAX_SPEED
+
+    # Clearances to assigned Passer Area borders
+    obs[16] = (passer.x_m - px_min) / FIELD_SCALE
+    obs[17] = (px_max - passer.x_m) / FIELD_SCALE
+    obs[18] = (py_max - passer.y_m) / FIELD_SCALE
+    obs[19] = (passer.y_m - py_min) / FIELD_SCALE
+
+    # Pass-line clearance against interceptor (id 0)
+    perp_norm, proj_t = _enemy_pass_line_stats(state, passer, striker)
+    obs[20] = perp_norm
+    obs[21] = proj_t
+
+    # Interceptor (id 0) features in slot 0
+    interceptor = state.robots_yellow.get(1)
+    if interceptor is not None:
+        dx = interceptor.x_m - passer.x_m
+        dy = interceptor.y_m - passer.y_m
+        dist = math.hypot(dx, dy)
+        obs[BASE_OBS_DIM + 0] = dx / FIELD_SCALE
+        obs[BASE_OBS_DIM + 1] = dy / FIELD_SCALE
+        obs[BASE_OBS_DIM + 2] = interceptor.vx_mps / MAX_SPEED
+        obs[BASE_OBS_DIM + 3] = interceptor.vy_mps / MAX_SPEED
+        obs[BASE_OBS_DIM + 4] = dist / FIELD_SCALE
+
+    return np.nan_to_num(obs, nan=0.0, posinf=1.0, neginf=-1.0)
+
+def passer_action_to_intent(
+    state: WorldState,
+    action: np.ndarray,
+    passer_id: int = 0,
+) -> RobotIntent:
+    """Convert SAC positioning action (vx, vy) into a dribbling RobotIntent without kicking."""
+    passer = state.robots_blue.get(passer_id)
+    vx = float(np.clip(action[0], -1.0, 1.0)) * MAX_SPEED
+    vy = float(np.clip(action[1], -1.0, 1.0)) * MAX_SPEED
+
+    dribbler = False
+    if passer is not None and state.ball is not None:
+        dist = math.hypot(state.ball.x_m - passer.x_m, state.ball.y_m - passer.y_m)
+        dribbler = bool(passer.infrared) or (dist < 0.25)
+
+    return RobotIntent(
+        vx_mps=vx,
+        vy_mps=vy,
+        kick_speed_mps=0.0,
+        dribbler=dribbler,
     )
-    nearest = by_distance[:K_OBSTACLES]
-
-    if ENEMY_FEATURES == 5:
-        features = []
-        for obstacle in nearest:
-            dx = (obstacle.x_m - robot.x_m) / NEAR_SCALE
-            dy = (obstacle.y_m - robot.y_m) / NEAR_SCALE
-            relative_vx = (obstacle.vx_mps - robot.vx_mps) / MAX_SPEED
-            relative_vy = (obstacle.vy_mps - robot.vy_mps) / MAX_SPEED
-            taken = 1.0
-            features += [dx, dy, relative_vx, relative_vy, taken]
-
-        features += [0.0] * ENEMY_FEATURES * (K_OBSTACLES - len(nearest))   # empty seats
-        return features
-
-    elif ENEMY_FEATURES == 6:
-        features = []
-        for obstacle in nearest:
-            dx = (obstacle.x_m - robot.x_m)
-            dy = (obstacle.y_m - robot.y_m)
-            distance_enemy = max(math.hypot(dx, dy), 1e-6)
-            direction_x = dx / distance_enemy
-            direction_y = dy / distance_enemy
-            relative_vx = (obstacle.vx_mps - robot.vx_mps) / MAX_SPEED
-            relative_vy = (obstacle.vy_mps - robot.vy_mps) / MAX_SPEED
-            taken = 1.0
-            closeness = max(0.0, 1.0 - (distance_enemy - 0.18) / 1.5) # 1.0 at contact (0.18 m), falls to 0.0 at 1.5 m and beyond
-            features += [direction_x, direction_y, closeness, relative_vx, relative_vy, taken]
-
-        features += [0.0] * ENEMY_FEATURES * (K_OBSTACLES - len(nearest))   # empty seats
-        return features
-
-def action_to_intent(action: np.ndarray) -> RobotIntent:
-    """convert two values for x and y -> RobotIntent(vx, vy)"""
-    intent = RobotIntent(
-        vx_mps = float(action[0]) * MAX_SPEED,
-        vy_mps = float(action[1]) * MAX_SPEED
-    )
-    return intent
