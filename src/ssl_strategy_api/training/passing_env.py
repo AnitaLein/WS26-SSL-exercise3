@@ -1,339 +1,242 @@
 import math
+
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from ssl_strategy_api import RobotIntent
 from ssl_strategy_api.adapters.rsoccer import to_rsoccer_commands
-from ssl_strategy_api.run_demos.run_rsoccer_exercise3 import (
-    EPISODE_SECONDS,
+from ssl_strategy_api.run_demos.run_rsoccer_exercise3 import Exercise3Env
+from ssl_strategy_api.strategies.passer_rule_executor import (
     PASSER_AREA,
-    STEP_SECONDS,
-    Exercise3Env,
+    STRIKER_AREA,
+    PasserExecState,
+    compute_lane_clearance,
+    execute_rule_pass_to_target,
 )
 from ssl_strategy_api.strategies.passing_features import (
+    ACT_DIM,
+    MAX_Y,
+    MIN_Y,
     OBS_DIM,
-    build_passer_obs,
-    passer_action_to_intent,
+    PASSER_AREA_LEFT,
+    PASSER_AREA_RIGHT,
+    PASSER_ID,
+    STRIKER_AREA_LEFT,
+    STRIKER_AREA_RIGHT,
+    STRIKER_ID,
+    action_to_striker_target,
+    build_obs,
+    find_interceptor,
 )
 
-PASSER_ID = 0
-STRIKER_ID = 1
-GOALKEEPER_ID = 0
-INTERCEPTOR_ID = 1
-PASSER_AREA_BOUNDS = (-3.5, -0.7, -3.0, 3.0)
-ZONE_START_M = 0.35
-CONTACT_M = 0.18
-FIELD_SCALE = 4.5
+PASS_COMPLETED_REASON = "PASS COMPLETED"
+
 
 class PassingEnv(gym.Env):
-    """Gymnasium wrapper around Exercise3Env for training a passer SAC policy
-    without an active interceptor."""
+    """SAC chooses (target_x, target_y, kick_pref); rule controller positions, aims, and kicks."""
 
-    def __init__(
-        self,
-        yellow_strategy,
-        action_repeat=4,
-        failure_penalty=10.0,
-        enemy_zone_penalty=0.0,
-        out_of_area_penalty=2.0,
-        pass_bonus=10.0,
-        crash_penalty=10.0,
-        disable_interceptor=True,
-        render_mode=None,
-    ):
+    def __init__(self, yellow_strategy, action_repeat=1, render_mode=None):
         super().__init__()
-        self.inner = Exercise3Env(
-            render_mode=render_mode,
-            stop_on_blue_goal_area=True,
-            episode_timeout=True,
-        )
+        self.inner = Exercise3Env(render_mode=render_mode)
         self.yellow = yellow_strategy
-        self.disable_interceptor = disable_interceptor
-        self.action_space = spaces.Box(-1.0, 1.0, shape=(2,), dtype=np.float32)
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
         self.observation_space = spaces.Box(-math.inf, math.inf, shape=(OBS_DIM,), dtype=np.float32)
-        self.max_steps = 2400  # 60s / 0.025s = 2400 sim steps
+        self.max_steps = 250
         self.action_repeat = action_repeat
-        self.failure_penalty = failure_penalty
-        self.enemy_zone_penalty = enemy_zone_penalty
-        self.out_of_area_penalty = out_of_area_penalty
-        self.pass_bonus = pass_bonus
-        self.crash_penalty = crash_penalty
-        self.prev_clearance_m: float | None = None
+        self.exec_state = PasserExecState()
+        self._init_episode_trackers()
 
-        self.state = None
+    def _init_episode_trackers(self):
         self.steps = 0
-        self.prev_ball_to_striker = 0.0
-        self.pass_completed = False
-
-    def _ball_to_striker_dist(self, state) -> float:
-        striker = state.robots_blue.get(STRIKER_ID)
-        if striker is None or state.ball is None:
-            return 0.0
-        return math.hypot(striker.x_m - state.ball.x_m, striker.y_m - state.ball.y_m)
+        self.episode_reward = 0.0
+        self.exec_state.reset()
+        self.ball_kicked = False
+        self.last_target: tuple[float, float] | None = None
+        self.prev_ball_to_target = None
+        self.min_interceptor_dist = float("inf")
+        self.out_of_bounds_penalized = False
+        self.intercept_penalized = False
+        self.stalled_in_interceptor_penalized = False
+        self.good_pass_zone_rewarded = False
+        self.good_pass_prox_rewarded = False
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         state, _ = self.inner.reset(seed=seed)
-        self.state = state
         self.yellow.reset()
-        self.steps = 0
-        self.prev_ball_to_striker = self._ball_to_striker_dist(state)
-        self.pass_completed = False
-        self.prev_clearance_m = None
-        obs = build_passer_obs(
-            state,
-            passer_id=PASSER_ID,
-            striker_id=STRIKER_ID,
-            passer_area_bounds=PASSER_AREA,
-        )
-        return obs, {}
+        self.state = state
+        self._init_episode_trackers()
+        return build_obs(state), {}
 
-    def _build_all_commands(self, action):
-        passer_intent = passer_action_to_intent(self.state, action, passer_id=PASSER_ID)
-        interceptor_intent = self._get_interceptor_intent()
-
-        commands = []
-        commands.extend(
-            to_rsoccer_commands(self.state, self.inner.passer_config, {PASSER_ID: passer_intent})
-        )
-        commands.extend(
-            to_rsoccer_commands(self.state, self.inner.striker_config, {STRIKER_ID: RobotIntent()})
-        )
-        commands.extend(
-            to_rsoccer_commands(
-                self.state, self.inner.goalkeeper_config, {GOALKEEPER_ID: RobotIntent()}
-            )
-        )
-        commands.extend(
-            to_rsoccer_commands(
-                self.state, self.inner.interceptor_config, {INTERCEPTOR_ID: interceptor_intent}
-            )
-        )
-        return commands
-
-    
     def _sim_step(self, action):
         self.steps += 1
+        tx, ty, kick_pref = action_to_striker_target(action)
+        self.last_target = (tx, ty)
 
-        # SAC controls the passer.
-        passer_intent = {
-            PASSER_ID: passer_action_to_intent(
-                self.state,
-                action,
-                passer_id=PASSER_ID,
-            )
-        }
-
-        # Keep the striker stationary for now.
-        striker_intent = {
-            STRIKER_ID: RobotIntent()
-        }
-
-        # Either disable the interceptor or let its strategy control it.
-        if self.disable_interceptor:
-            interceptor_intent = {
-                INTERCEPTOR_ID: RobotIntent()
-            }
-        else:
-            raw_yellow = self.yellow.decide(
-                self.state,
-                self.inner.interceptor_config,
-            )
-
-            if isinstance(raw_yellow, RobotIntent):
-                interceptor_intent = {
-                    INTERCEPTOR_ID: raw_yellow
-                }
-            else:
-                interceptor_intent = {
-                    INTERCEPTOR_ID: raw_yellow.get(
-                        INTERCEPTOR_ID,
-                        RobotIntent(),
-                    )
-                }
-
-        # Convert intents into simulator commands.
-        commands = to_rsoccer_commands(
-            self.state,
-            self.inner.passer_config,
-            passer_intent,
+        passer_intent_map, did_kick = execute_rule_pass_to_target(
+            state=self.state,
+            passer_id=PASSER_ID,
+            target_x=tx,
+            target_y=ty,
+            kick_pref=kick_pref,
+            exec_state=self.exec_state,
+            passer_area=PASSER_AREA,
+            striker_area=STRIKER_AREA,
         )
+        if did_kick:
+            self.ball_kicked = True
 
-        commands += to_rsoccer_commands(
-            self.state,
-            self.inner.striker_config,
-            striker_intent,
-        )
+        interceptor_intent = self.yellow.decide(self.state, self.inner.interceptor_config)
+        commands = to_rsoccer_commands(self.state, self.inner.passer_config, passer_intent_map)
+        commands += to_rsoccer_commands(self.state, self.inner.interceptor_config, interceptor_intent)
 
-        commands += to_rsoccer_commands(
-            self.state,
-            self.inner.interceptor_config,
-            interceptor_intent,
-        )
+        state, _, done, _, _ = self.inner.step(commands)
+        reason = self.inner.reason
+        terminated = done
+        truncated = not done and self.steps >= self.max_steps
 
-        # Advance simulation.
-        state, _, terminated, truncated, info = self.inner.step(commands)
+        striker = state.robots_blue.get(STRIKER_ID)
+        if striker and striker.infrared:
+            terminated = True
+            truncated = False
+            reason = PASS_COMPLETED_REASON
 
-        reason = info.get("reason")
-
-        reward, self.prev_clearance_m = self._reward_passing(
-            state,
-            reason=reason,
-            prev_clearance_m=self.prev_clearance_m,
-        )
-
-        is_trunc = truncated or (
-            not terminated and self.steps >= self.max_steps
-        )
-
+        reward = self._reward(state, terminated, truncated, reason, tx, ty, did_kick)
         self.state = state
+        return reward, terminated, truncated, reason
 
-        return float(reward), terminated, is_trunc, reason
-
-    
     def step(self, action):
         total_reward = 0.0
-        reason = None
         terminated = False
         truncated = False
+        reason = None
+
         for _ in range(self.action_repeat):
             reward, terminated, truncated, reason = self._sim_step(action)
             total_reward += reward
             if terminated or truncated:
                 break
-        info = {
-            "reason": reason,
-            "is_success": self.pass_completed or reason == "goal",
-        }
-        obs = build_passer_obs(
-            self.state,
-            passer_id=PASSER_ID,
-            striker_id=STRIKER_ID,
-            passer_area_bounds=PASSER_AREA,
-        )
-        return obs, total_reward, terminated, truncated, info
 
-    
-    def _enemy_pass_line_stats(self,state, passer, striker) -> tuple[float, float]:
-        """Returns (normalized_perp_dist, proj_t) of interceptor (id 0) for segment passer->striker."""
-        interceptor = state.robots_yellow.get(1)
-        if passer is None or striker is None or interceptor is None:
-            return 1.0, 0.5
+        self.episode_reward += total_reward
+        info = {"is_success": reason == PASS_COMPLETED_REASON}
 
-        ax, ay = passer.x_m, passer.y_m
-        bx, by = striker.x_m, striker.y_m
-        abx, aby = bx - ax, by - ay
-        ab_len_sq = abx * abx + aby * aby
-        if ab_len_sq < 1e-6:
-            return 1.0, 0.5
-
-        apx, apy = interceptor.x_m - ax, interceptor.y_m - ay
-        t = max(0.0, min(1.0, (apx * abx + apy * aby) / ab_len_sq))
-        cx, cy = ax + t * abx, ay + t * aby
-        perp = math.hypot(interceptor.x_m - cx, interceptor.y_m - cy)
-        return min(perp, FIELD_SCALE) / FIELD_SCALE, float(t)
-    
-    # Auszug aus _reward_passing in passing_env.py (ersetzt das bisherige ungerichtete Wegstoßen)
-    def _reward_passing(
-            self,
-    state,
-    passer_id: int = 0,
-    striker_id: int = 1,
-    reason = None,
-    passer_area_bounds: tuple[float, float, float, float] = PASSER_AREA_BOUNDS,
-    prev_clearance_m: float | None = None,
-    catch_radius_m: float = 0.55,
-) -> tuple[float, float | None]:
-        """
-        Compute SAC positioning reward (no ball-approach distance reward).
-        Alignment rewards aiming close enough to the striker (within catch_radius_m)
-        rather than requiring pinpoint accuracy.
-        Returns (reward, updated_prev_clearance_m).
-        """
-        passer = state.robots_blue.get(passer_id)
-        striker = state.robots_blue.get(striker_id)
-        interceptor = state.robots_yellow.get(1)
-        if passer is None:
-            return -0.02, prev_clearance_m
-
-        # 1. Time penalty every step
-        reward = -0.02
-
-        # 2. Zone check (inside passer_area_bounds vs near/outside border)
-        px_min, px_max, py_min, py_max = passer_area_bounds
-        in_zone = (px_min <= passer.x_m <= px_max) and (py_min <= passer.y_m <= py_max)
-
-        margin = 0.12
-        inner_deficit = (
-            max(0.0, (px_min + margin) - passer.x_m)
-            + max(0.0, passer.x_m - (px_max - margin))
-            + max(0.0, (py_min + margin) - passer.y_m)
-            + max(0.0, passer.y_m - (py_max - margin))
-        )
-        outside_excess = (
-            max(0.0, px_min - passer.x_m)
-            + max(0.0, passer.x_m - px_max)
-            + max(0.0, py_min - passer.y_m)
-            + max(0.0, passer.y_m - py_max)
-        )
-
-        if in_zone:
-            reward += 0.05
-        else:
-            reward -= 0.40 + 3.0 * outside_excess
-        reward -= 1.2 * inner_deficit
-
-        # 3. Ball possession / losing-the-ball penalty
-        p2b = (
-            math.hypot(state.ball.x_m - passer.x_m, state.ball.y_m - passer.y_m)
-            if state.ball is not None
-            else math.inf
-        )
-        has_ball = bool(passer.infrared) or (p2b < 0.22)
-
-        if not has_ball:
-            reward -= 0.50
-            return float(reward), None
-
-        reward += 0.08  # Controlling the ball on dribbler
-
-            # 4. Free position relative to interceptor (id 0)
-        interceptor = state.robots_yellow.get(1)
-        opp_dist = (
-            math.hypot(interceptor.x_m - passer.x_m, interceptor.y_m - passer.y_m)
-            if interceptor is not None
-            else 2.0
-        )
-        perp_norm, _ = self._enemy_pass_line_stats(state, passer, striker)
-        perp_m = perp_norm * FIELD_SCALE
-        free_score = min(min(perp_m, 1.2) / 1.2, min(opp_dist, 1.2) / 1.2)
-
-        if prev_clearance_m is not None:
-            reward += 0.40 * (free_score - prev_clearance_m)
-
-        reward += 0.20 * free_score
-
-        # 5. Forgiving alignment toward striker ("close enough" gets full credit)
-        if striker is not None:
-            dx = striker.x_m - passer.x_m
-            dy = striker.y_m - passer.y_m
-            dist_to_striker = max(math.hypot(dx, dy), 0.3)
-            aim_angle = math.atan2(dy, dx)
-            angle_err = abs(
-                math.atan2(
-                    math.sin(aim_angle - passer.heading_rad),
-                    math.cos(aim_angle - passer.heading_rad),
-                )
+        if terminated or truncated:
+            print(
+                f"[PassingEnv] step={self.steps:03d} | "
+                f"reason={reason or ('TRUNCATED' if truncated else 'DONE')} | "
+                f"ep_reward={self.episode_reward:7.2f} | "
+                f"success={info['is_success']}"
             )
-            tol_rad = max(0.20, min(0.50, math.atan2(catch_radius_m, dist_to_striker)))
-            if angle_err <= tol_rad:
-                align_score = 1.0
-            else:
-                align_score = max(0.0, math.cos(angle_err - tol_rad))
-            reward += 0.20 * align_score
+            self.episode_reward = 0.0
 
-        return float(reward), free_score
+        return build_obs(self.state), total_reward, terminated, truncated, info
+
+    def _out_of_area_penalty(self, robot) -> float:
+        x_min, x_max, y_min, y_max = PASSER_AREA
+        dx = max(0.0, x_min - robot.x_m, robot.x_m - x_max)
+        dy = max(0.0, y_min - robot.y_m, robot.y_m - y_max)
+        dist_outside = math.hypot(dx, dy)
+        if dist_outside <= 0.0:
+            return 0.0
+        return 2.5 + 10.0 * dist_outside + 15.0 * (dist_outside ** 2)
+
+    def _out_of_bounds_penalty(self, ball, field_half_length: float = 4.5) -> float:
+        if self.out_of_bounds_penalized:
+            return 0.0
+        left_oob = max(0.0, (-field_half_length) - ball.x_m)
+        top_oob = max(0.0, ball.y_m - MAX_Y)
+        bottom_oob = max(0.0, MIN_Y - ball.y_m)
+        if left_oob > 0.0 or top_oob > 0.0 or bottom_oob > 0.0:
+            self.out_of_bounds_penalized = True
+            excess = left_oob + top_oob + bottom_oob
+            return 30.0 + 10.0 * min(excess, 2.0)
+        return 0.0
+
+    def _reward(
+        self,
+        state,
+        terminated: bool,
+        truncated: bool,
+        reason,
+        tx: float,
+        ty: float,
+        did_kick: bool,
+    ) -> float:
+        passer = state.robots_blue.get(PASSER_ID)
+        striker = state.robots_blue.get(STRIKER_ID)
+        interceptor = find_interceptor(state)
+        ball = state.ball
+
+        if passer is None or striker is None or ball is None:
+            return 0.0
+
+        reward = -0.02
+        reward -= self._out_of_area_penalty(passer)
+
+        clearance, _ = compute_lane_clearance(state, passer, tx, ty)
+        striker_to_target = math.hypot(striker.x_m - tx, striker.y_m - ty)
+        reach_score = max(0.0, 1.0 - striker_to_target / 2.2)
+        clear_score = max(0.0, min(1.0, (clearance - 0.35) / 1.15))
+
+        # 1. Reward SAC for selecting a clear, reachable target inside STRIKER_AREA
+        if bool(passer.infrared):
+            reward += 0.20 * clear_score + 0.15 * reach_score
+            if self.exec_state.hold_steps > 25:
+                reward -= 0.04 * (self.exec_state.hold_steps - 25)
+
+        if did_kick:
+            reward += 10.0 * clear_score + 8.0 * reach_score
+
+        # 2. In-flight progress toward chosen target & striker
+        ball_speed = math.hypot(ball.vx_mps, ball.vy_mps)
+        ball_to_target = math.hypot(tx - ball.x_m, ty - ball.y_m)
+        if self.ball_kicked and self.prev_ball_to_target is not None:
+            reward += 4.0 * (self.prev_ball_to_target - ball_to_target)
+        self.prev_ball_to_target = ball_to_target
+
+        if self.ball_kicked and interceptor is not None:
+            ball_to_int = math.hypot(ball.x_m - interceptor.x_m, ball.y_m - interceptor.y_m)
+            self.min_interceptor_dist = min(self.min_interceptor_dist, ball_to_int)
+            if ball_to_int < 0.70:
+                reward -= 0.08 * (1.0 - ball_to_int / 0.70)
+
+        in_interceptor_zone = PASSER_AREA_RIGHT < ball.x_m < STRIKER_AREA_LEFT
+        if (
+            self.ball_kicked
+            and in_interceptor_zone
+            and ball_speed < 0.85
+            and not self.stalled_in_interceptor_penalized
+        ):
+            self.stalled_in_interceptor_penalized = True
+            reward -= 18.0
+
+        in_striker_area = (
+            STRIKER_AREA_LEFT <= ball.x_m <= STRIKER_AREA_RIGHT
+            and MIN_Y <= ball.y_m <= MAX_Y
+        )
+        if self.ball_kicked and in_striker_area and not self.good_pass_zone_rewarded:
+            self.good_pass_zone_rewarded = True
+            reward += 35.0 + 4.0 * min(self.min_interceptor_dist, 1.5)
+
+        ball_to_striker = math.hypot(striker.x_m - ball.x_m, striker.y_m - ball.y_m)
+        if self.ball_kicked and ball_to_striker < 0.45 and not self.good_pass_prox_rewarded:
+            self.good_pass_prox_rewarded = True
+            reward += 35.0 * (0.5 + 0.5 * max(0.0, 1.0 - ball_to_striker / 0.45))
+
+        reward -= self._out_of_bounds_penalty(ball)
+
+        if interceptor is not None and not self.intercept_penalized:
+            int_dist = math.hypot(interceptor.x_m - ball.x_m, interceptor.y_m - ball.y_m)
+            if bool(getattr(interceptor, "infrared", False)) or (self.ball_kicked and int_dist < 0.20):
+                self.intercept_penalized = True
+                reward -= 35.0
+
+        if striker.infrared:
+            reward += 160.0 + 15.0 * min(self.min_interceptor_dist, 1.5)
+        elif terminated or truncated:
+            reward -= 60.0 if not self.ball_kicked else 10.0
+
+        return float(reward)
 
     def close(self):
         self.inner.close()

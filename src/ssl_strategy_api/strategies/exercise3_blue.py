@@ -1,335 +1,83 @@
-"""Blue team strategies for Exercise 3: the passer and the striker."""
-import math
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional
+import math
+from typing import Mapping
 
-from stable_baselines3 import SAC
-from ssl_strategy_api import RobotIntent, TeamConfig, WorldState
-from ssl_strategy_api.run_demos.run_rsoccer_exercise3 import PASSER_AREA
-from ssl_strategy_api.strategies.passing_features import (
-    build_passer_obs,
-    passer_action_to_intent,
-)
 import numpy as np
+from stable_baselines3 import SAC
 
-# Put your team name here. It is shown at the top of the evaluation window.
+from ssl_strategy_api import RobotIntent, TeamConfig, WorldState
+from ssl_strategy_api.strategies.passer_rule_executor import (
+    PASSER_AREA,
+    STRIKER_AREA,
+    PasserExecState,
+    execute_rule_pass_to_target,
+)
+from ssl_strategy_api.strategies.passing_features import (
+    action_to_striker_target,
+    build_obs,
+)
+
 TEAM_NAME = "Gradient Defenders"
-MODEL_FILE = "sac_positioning_with_interceptor"
-PASS_TRIGGER_DIST_M = 0.16
-MAX_SPEED = 2.0
-FIELD_SCALE = 4.5
-STRIKER_ID = 1
-MAX_KICK_SPEED_MPS = 5.0
-
+MODEL_PATH = Path(__file__).parents[0] / "sac_target_passer.zip"
 
 
 class PasserStrategy:
-    def __init__(
-        self,
-        sac_model=None,
-        model_path: str | Path | None = None,
-        passer_area: tuple[float, float, float, float] = PASSER_AREA,
-        min_lane_clearance_m: float = 0.50,
-        min_target_clearance_m: float = 0.55,
-        interceptor_time_margin_s: float = 0.15,
-        opp_max_speed_mps: float = 2.5,
-        aim_tol_rad: float = 0.10,
-        min_settle_steps: int = 15,
-        pos_change_tol_mps: float = 0.12,
-        max_hold_steps: int = 110,
-        kick_speed_mps: float | None = None,
-        kick_speed_scale: float = 1.0,
-    ):
-        self.passer_area = passer_area
-        self.min_lane_clearance_m = min_lane_clearance_m
-        self.min_target_clearance_m = min_target_clearance_m
-        self.interceptor_time_margin_s = interceptor_time_margin_s
-        self.opp_max_speed_mps = opp_max_speed_mps
-        self.aim_tol_rad = aim_tol_rad
-        self.min_settle_steps = min_settle_steps
-        self.pos_change_tol_mps = pos_change_tol_mps
-        self.max_hold_steps = max_hold_steps
+    """SAC chooses (target_x, target_y, kick_pref); rule controller positions, aims, and kicks."""
 
-        # Adjustable kick speed:
-        # - If kick_speed_mps is set (e.g. 3.2), use that directly (clamped to [1.0, MAX_KICK_SPEED_MPS]).
-        # - Otherwise compute distance-based speed and multiply by kick_speed_scale.
-        self.kick_speed_mps = kick_speed_mps
-        self.kick_speed_scale = kick_speed_scale
+    def __init__(self, model_path: Path = MODEL_PATH):
+        self.model = SAC.load(model_path)
+        self.exec_state = PasserExecState()
+        self.prev_obs: np.ndarray | None = None
+        self.prev_action: np.ndarray | None = None
 
-        if sac_model is not None:
-            self.sac_model = sac_model
-        elif model_path is not None and SAC is not None:
-            self.sac_model = SAC.load(str(model_path))
-        else:
-            self.sac_model = None
+    def reset(self, seed=None) -> None:
+        self.exec_state.reset()
+        self.prev_obs = None
+        self.prev_action = None
 
-        self.phase = "APPROACH"
-        self.hold_steps = 0
-        self.settled_steps = 0
-        self._prev_sac_vel: tuple[float, float] | None = None
-
-    def set_kick_speed(
-        self, kick_speed_mps: float | None = None, kick_speed_scale: float | None = None
-    ) -> None:
-        """Adjust kick speed on the fly during evaluation or tuning."""
-        if kick_speed_mps is not None:
-            self.kick_speed_mps = kick_speed_mps
-        if kick_speed_scale is not None:
-            self.kick_speed_scale = kick_speed_scale
-
-    def reset(self, seed: int | None = None) -> None:
-        self.phase = "APPROACH"
-        self.hold_steps = 0
-        self.settled_steps = 0
-        self._prev_sac_vel = None
-
-    def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
-        return self.step(state, config)
-
-    def idle(self, config: TeamConfig) -> Mapping[int, RobotIntent]:
-        passer_id = config.controlled_robot_ids[0]
-        return {passer_id: RobotIntent()}
-    def _compute_kick_speed(self, pass_dist: float, angle_err_rad: float = 0.0) -> float:
-            if self.kick_speed_mps is not None:
-                raw_speed = self.kick_speed_mps
-            else:
-                # Firm enough to beat the interceptor across the lane, softer than full MAX_KICK_SPEED_MPS
-                base_speed = 1.25 + 1.05 * pass_dist
-                angle_factor = max(0.88, 1.0 - 0.15 * abs(angle_err_rad))
-                raw_speed = base_speed * angle_factor * self.kick_speed_scale
-
-            return float(max(1.5, min(4.0, raw_speed)))
-
-    def step(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
-        passer_id = config.controlled_robot_ids[0]
-        passer = state.robots_blue.get(passer_id)
-        if passer is None or state.ball is None:
-            self.reset()
-            return self.idle(config)
-
-        ball_dist = math.hypot(state.ball.x_m - passer.x_m, state.ball.y_m - passer.y_m)
-        has_ball = bool(passer.infrared) or ball_dist <= 0.16
-        print(self.phase)
-
-        if not has_ball and ball_dist > 0.28:
-            self.phase = "APPROACH"
-            self.hold_steps = 0
-            self.settled_steps = 0
-            self._prev_sac_vel = None
-
-        if self.phase == "APPROACH":
-            return self.approach(state, config)
-        return self.position_sac_and_kick(state, config)
-
-    def approach(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
-        passer_id = config.controlled_robot_ids[0]
-        passer = state.robots_blue.get(passer_id)
-        if passer is None or state.ball is None:
-            return self.idle(config)
-
-        dx = state.ball.x_m - passer.x_m
-        dy = state.ball.y_m - passer.y_m
-        distance = max(math.hypot(dx, dy), 1e-6)
-
-        target_angle = math.atan2(dy, dx)
-        angle_error = math.atan2(
-            math.sin(target_angle - passer.heading_rad),
-            math.cos(target_angle - passer.heading_rad),
-        )
-
-        # Face the ball before pushing full speed so the dribbler catches it cleanly
-        facing_factor = max(0.15, math.cos(angle_error))
-        speed_approach = min(1.4, max(0.18, 2.0 * distance)) * facing_factor
-        vx = speed_approach * (dx / distance)
-        vy = speed_approach * (dy / distance)
-
-        # Only clamp if the robot is actually outside passer_area, not just within 0.06m
-        x_min, x_max, y_min, y_max = self.passer_area
-        if passer.x_m < x_min and vx < 0.0:
-            vx = 0.0
-        elif passer.x_m > x_max and vx > 0.0:
-            vx = 0.0
-        if passer.y_m < y_min and vy < 0.0:
-            vy = 0.0
-        elif passer.y_m > y_max and vy > 0.0:
-            vy = 0.0
-
-        has_contact = bool(passer.infrared)
-        if has_contact:
-            self.phase = "POSITION_SAC"
-            self.hold_steps = 0
-            self.settled_steps = 0
-            self._prev_sac_vel = None
-
-        return {
-            passer_id: RobotIntent(
-                vx_mps=vx,
-                vy_mps=vy,
-                angular_velocity_rad_s=max(-3.5, min(3.5, 4.5 * angle_error)),
-                dribbler=has_contact or distance < 0.85,
-            )
-        }
-
-    def position_sac_and_kick(
-        self, state: WorldState, config: TeamConfig
-    ) -> Mapping[int, RobotIntent]:
-        passer_id = config.controlled_robot_ids[0]
-        passer = state.robots_blue.get(passer_id)
-        striker = state.robots_blue.get(STRIKER_ID)
-
-        if passer is None or state.ball is None:
-            return self.idle(config)
-
-        self.hold_steps += 1
-
-        # 1. SAC positioning velocity
-        if self.sac_model is not None:
-            obs = build_passer_obs(
-                state,
-                passer_id=passer_id,
-                striker_id=STRIKER_ID,
-                passer_area_bounds=self.passer_area,
-            )
-            action, _ = self.sac_model.predict(obs, deterministic=True)
-            vx = float(np.clip(action[0], -1.0, 1.0)) * MAX_SPEED
-            vy = float(np.clip(action[1], -1.0, 1.0)) * MAX_SPEED
-        else:
-            vx, vy = 0.0, 0.0
-
-        # Track whether SAC has settled into a steady position
-        if self._prev_sac_vel is not None:
-            vel_delta = math.hypot(vx - self._prev_sac_vel[0], vy - self._prev_sac_vel[1])
-            if vel_delta <= self.pos_change_tol_mps:
-                self.settled_steps += 1
-            else:
-                self.settled_steps = 0
-        self._prev_sac_vel = (vx, vy)
-        positioned = self.settled_steps >= self.min_settle_steps
-
-        # 2. Target, kick speed, and full zone / interceptor reachability check
-        target_x, target_y, kick_speed, zone_safe = self._pass_zone_check(
-            state, passer, striker
-        )
-        target_angle = math.atan2(target_y - passer.y_m, target_x - passer.x_m)
-        angle_error = math.atan2(
-            math.sin(target_angle - passer.heading_rad),
-            math.cos(target_angle - passer.heading_rad),
-        )
-        turn_cmd = max(-3.5, min(3.5, 4.5 * angle_error))
-
-        # Once positioned and nearly aligned, damp SAC velocity so the shot stays steady
-        if positioned and abs(angle_error) < 0.22:
-            vx *= 0.2
-            vy *= 0.2
-
-        # Keep passer inside passer_area
-        vx, vy = self._keep_inside_area(passer, vx, vy)
-
-        # 3. Wait for position + alignment + safe zone (with fallback after max_hold_steps)
-        aligned = abs(angle_error) < self.aim_tol_rad
-        timed_out = self.hold_steps >= self.max_hold_steps
-
-        if positioned and aligned and zone_safe:
-            self.phase = "APPROACH"
-            self.hold_steps = 0
-            self.settled_steps = 0
-            self._prev_sac_vel = None
-
-            return {
-                passer_id: RobotIntent(
-                    vx_mps=0.0,
-                    vy_mps=0.0,
-                    angular_velocity_rad_s=0.0,
-                    kick_speed_mps=kick_speed,
-                    dribbler=False,
-                )
-            }
-
-        return {
-            passer_id: RobotIntent(
-                vx_mps=vx,
-                vy_mps=vy,
-                angular_velocity_rad_s=turn_cmd,
-                dribbler=True,
-            )
-        }
-
-    def _keep_inside_area(self, passer, vx: float, vy: float) -> tuple[float, float]:
-        x_min, x_max, y_min, y_max = self.passer_area
-        margin = 0.06
-        if passer.x_m < x_min + margin and vx < 0.0:
-            vx = 0.35
-        elif passer.x_m > x_max - margin and vx > 0.0:
-            vx = -0.35
-        if passer.y_m < y_min + margin and vy < 0.0:
-            vy = 0.35
-        elif passer.y_m > y_max - margin and vy > 0.0:
-            vy = -0.35
-        return vx, vy
-
-    @staticmethod
+    def _predict_target_action(self, obs: np.ndarray) -> np.ndarray:
+        if self.prev_obs is not None and self.prev_action is not None and np.array_equal(obs, self.prev_obs):
+            return self.prev_action
+        self.prev_obs = obs
+        action, _ = self.model.predict(obs, deterministic=True)
+        self.prev_action = np.asarray(action, dtype=np.float32)
+        return self.prev_action
     def _point_to_segment_dist_and_proj(
-        px: float, py: float, ax: float, ay: float, bx: float, by: float
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
     ) -> tuple[float, float, float, float]:
-        abx, aby = bx - ax, by - ay
+        """Return (distance, closest_x, closest_y, t_clamped) from point P to segment AB."""
+        abx = bx - ax
+        aby = by - ay
         ab_len_sq = abx * abx + aby * aby
-        if ab_len_sq < 1e-6:
+        if ab_len_sq <= 1e-12:
             return math.hypot(px - ax, py - ay), ax, ay, 0.0
+
         t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab_len_sq))
-        cx, cy = ax + t * abx, ay + t * aby
+        cx = ax + t * abx
+        cy = ay + t * aby
         return math.hypot(px - cx, py - cy), cx, cy, t
 
-    def _pass_zone_check(
-        self, state: WorldState, passer, striker
-    ) -> tuple[float, float, float, bool]:
-        """Returns (target_x, target_y, kick_speed, is_zone_safe)."""
-        if striker is not None:
-            raw_dist = max(0.3, math.hypot(striker.x_m - passer.x_m, striker.y_m - passer.y_m))
-            est_speed = self._compute_kick_speed(raw_dist)
-            lead_t = min(0.30, raw_dist / max(est_speed, 1.5))
-            tx = striker.x_m + striker.vx_mps * lead_t
-            ty = striker.y_m + striker.vy_mps * lead_t
-            pass_dist = max(0.3, math.hypot(tx - passer.x_m, ty - passer.y_m))
-            aim_angle = math.atan2(ty - passer.y_m, tx - passer.x_m)
-            angle_err = abs(
-                math.atan2(
-                    math.sin(aim_angle - passer.heading_rad),
-                    math.cos(aim_angle - passer.heading_rad),
-                )
-            )
-            kick_speed = self._compute_kick_speed(pass_dist, angle_err)
-        else:
-            tx = min(FIELD_SCALE * 0.45, max(-FIELD_SCALE * 0.45, passer.x_m + 1.5))
-            ty = passer.y_m
-            pass_dist = max(0.5, math.hypot(tx - passer.x_m, ty - passer.y_m))
-            kick_speed = self._compute_kick_speed(pass_dist)
+    def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
+        passer_id = config.controlled_robot_ids[0]
+        if passer_id not in state.robots_blue or state.ball is None:
+            self.reset()
+            return {passer_id: RobotIntent()}
 
-        if not state.robots_yellow:
-            return tx, ty, kick_speed, True
+        obs = build_obs(state)
+        action = self._predict_target_action(obs)
+        tx, ty, kick_pref = action_to_striker_target(action)
 
-        for opp in state.robots_yellow.values():
-            # 1. Distance to pass segment and closest point on segment
-            line_dist, cx, cy, t = self._point_to_segment_dist_and_proj(
-                opp.x_m, opp.y_m, passer.x_m, passer.y_m, tx, ty
-            )
-            if line_dist < self.min_lane_clearance_m:
-                return tx, ty, kick_speed, False
-
-            # 2. Clearance around the target/catch zone
-            spot_dist = math.hypot(opp.x_m - tx, opp.y_m - ty)
-            if spot_dist < self.min_target_clearance_m:
-                return tx, ty, kick_speed, False
-
-            # 3. Reachability check: can the opponent reach the closest point on the lane
-            #    before the ball gets there (plus safety margin)?
-            ball_arrival_s = (t * pass_dist) / max(kick_speed, 0.5)
-            opp_reach_s = line_dist / max(self.opp_max_speed_mps, 0.1)
-            if opp_reach_s < ball_arrival_s + self.interceptor_time_margin_s:
-                return tx, ty, kick_speed, False
-
-        return tx, ty, kick_speed, True
-
+        intent_map, _ = execute_rule_pass_to_target(
+            state=state,
+            passer_id=passer_id,
+            target_x=tx,
+            target_y=ty,
+            kick_pref=kick_pref,
+            exec_state=self.exec_state,
+            passer_area=PASSER_AREA,
+            striker_area=STRIKER_AREA,
+        )
+        return intent_map
 
 STRIKER_AREA = (0.7, 3.5, -3.0, 3.0)  # Match your repo's Striker Area (x_min, x_max, y_min, y_max)
 PASSER_ID = 0
