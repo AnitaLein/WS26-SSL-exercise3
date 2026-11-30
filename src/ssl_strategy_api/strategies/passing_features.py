@@ -87,12 +87,25 @@ def build_obs(state: WorldState):
     features[28] = striker.angular_velocity_rad_s / MAX_ANGULAR_SPEED
     return features
 
-def passer_intent(action: np.ndarray) -> Mapping[int, RobotIntent]:
+def passer_intent(
+    action: np.ndarray, kick_threshold: float = 0.15
+) -> Mapping[int, RobotIntent]:
+    a3 = float(action[3])
+    if a3 > kick_threshold:
+        scaled = (a3 - kick_threshold) / (1.0 - kick_threshold)
+        power_frac = min(1.0, 0.50 + 0.50 * max(0.0, scaled))
+        kick_speed = power_frac * MAX_KICK_SPEED_MPS
+        dribbler = False
+    else:
+        kick_speed = 0.0
+        dribbler = True
+
     return {
         PASSER_ID: RobotIntent(
-        vx_mps = float(action[0]) * MAX_SPEED,
-        vy_mps = float(action[1]) * MAX_SPEED,
-        angular_velocity_rad_s = float(action[2]) * MAX_ANGULAR_SPEED,
-        dribbler = float(action[3]) <= -0.1,
-        kick_speed_mps = np.clip(float(action[3]) * MAX_KICK_SPEED_MPS, 0, MAX_KICK_SPEED_MPS)
-    )}
+            vx_mps=float(action[0]) * MAX_SPEED,
+            vy_mps=float(action[1]) * MAX_SPEED,
+            angular_velocity_rad_s=float(action[2]) * MAX_ANGULAR_SPEED,
+            dribbler=dribbler,
+            kick_speed_mps=kick_speed,
+        )
+    }
