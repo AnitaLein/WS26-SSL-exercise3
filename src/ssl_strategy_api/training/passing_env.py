@@ -28,10 +28,11 @@ class PassingEnv(gym.Env):
         self.yellow = yellow_strategy
         self.action_space = spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
         self.observation_space = spaces.Box(-math.inf, math.inf, shape=(OBS_DIM,), dtype=np.float32)
-        self.max_steps = 250
+        self.max_steps = 300
         self.action_repeat = action_repeat
         self.prev_ball_to_striker = None
         self.prev_ball_x = None
+        self.min_interceptor_dist = float("inf")
         self.ball_area = "PASSER"
 
     def reset(self, *, seed=None, options=None):
@@ -42,6 +43,7 @@ class PassingEnv(gym.Env):
         self.steps = 0
         self.prev_ball_to_striker = None
         self.prev_ball_x = None
+        self.min_interceptor_dist = float("inf")
         self.ball_area = "PASSER"
         return build_obs(state), {}
 
@@ -62,7 +64,7 @@ class PassingEnv(gym.Env):
             truncated = False
             reason = PASS_COMPLETED_REASON
         info = {"is_success": reason == PASS_COMPLETED_REASON}
-        reward = self._reward(state, terminated, truncated, info)
+        reward = self._reward(state, terminated, truncated, reason)
         self.state = state
 
         return reward, terminated, truncated, reason
@@ -77,6 +79,7 @@ class PassingEnv(gym.Env):
             reward, terminated, truncated, reason = self._sim_step(action)
             total_reward += reward
             if terminated or truncated:      # episode over
+                print(reason)
                 break
         info = {"is_success": reason == PASS_COMPLETED_REASON}
         return build_obs(self.state), total_reward, terminated, truncated, info
@@ -88,61 +91,91 @@ class PassingEnv(gym.Env):
         dist_outside = math.hypot(dx, dy)
         if dist_outside == 0.0:
             return 0.0
-        return 0.5 + 2.0 * dist_outside  # immediate step penalty + distance gradient back inside
+        return 2.0 + 2.0 * dist_outside  # immediate step penalty + distance gradient back inside
 
-    def _reward(self, state, terminated: bool, truncated: bool, inner_info: dict) -> float:
+    def _reward(self, state, terminated: bool, truncated: bool, reason) -> float:
         passer = state.robots_blue.get(PASSER_ID)
         striker = state.robots_blue.get(STRIKER_ID)
         interceptor = state.robots_yellow.get(INTERCEPTOR_ID)
         ball = state.ball
 
-        reward = -0.01  # small step penalty to encourage fast execution
+        reward = -0.02  # stronger step penalty so waiting is costly
 
-        # 1. Ball-to-striker progress shaping (main dense signal)
+        # Track whether passer has ever possessed the ball
+        if passer.infrared:
+            self.hold_steps += 1
+        else:
+            self.hold_steps = 0
+
+        # 1. Escalating penalty if passer holds the ball too long (> 25 sim steps = 0.6s)
+        if passer.infrared and self.hold_steps > 25:
+            reward -= 0.05 * (self.hold_steps - 25)
+
+        # 2. One-time KICK BONUS: passer released the ball with forward speed inside Passer Area
+        if (
+                not passer.infrared
+                and self.ball_area == "PASSER"
+                and passer.x_m <= PASSER_AREA_RIGHT
+                and ball.vx_mps > 1.5
+        ):
+            reward += 35.0 + 3.0 * min(ball.vx_mps, 4.0)
+            self.ball_area = "KICKED"
+
+        # 3. Ball-to-striker progress shaping (only active AFTER the ball is kicked)
         ball_to_striker = math.hypot(striker.x_m - ball.x_m, striker.y_m - ball.y_m)
-        progress = self.prev_ball_to_striker - ball_to_striker if self.prev_ball_to_striker is not None else 0.0
+        if self.ball_area != "PASSER":
+            progress = (self.prev_ball_to_striker - ball_to_striker) if self.prev_ball_to_striker is not None else 0.0
+            reward += 4.0 * progress
         self.prev_ball_to_striker = ball_to_striker
-        reward += 5.0 * progress
 
-        ball_x_progress = self.prev_ball_x - ball.x_m if self.prev_ball_x is not None else 0.0
-        self.prev_ball_x = ball.x_m
-        reward += 5.0 * ball_x_progress
-
-        # 2. Aiming & lane-clearance shaping while passer holds the ball
+        # 4. Pre-pass aiming while holding the ball
         if passer.infrared:
             dx_s = striker.x_m - passer.x_m
             dy_s = striker.y_m - passer.y_m
-            dist_s = max(math.hypot(dx_s, dy_s), 1e-6)
+            aim_angle = math.atan2(dy_s, dx_s)
+            heading_err = abs(math.atan2(
+                math.sin(aim_angle - passer.heading_rad),
+                math.cos(aim_angle - passer.heading_rad),
+            ))
+            reward += 0.02 * math.cos(heading_err)
 
-            # Penalize kicking directly into a blocked passing lane
-            dx_i = interceptor.x_m - passer.x_m
-            dy_i = interceptor.y_m - passer.y_m
-            t = np.clip((dx_i * dx_s + dy_i * dy_s) / (dist_s ** 2), 0.0, 1.0)
-            lane_dist = math.hypot(dx_i - t * dx_s, dy_i - t * dy_s)
-            if lane_dist < 0.35:
-                reward -= 0.03 * (1.0 - lane_dist / 0.35)
+        # 5. Interceptor clearance while ball is in flight
+        if not passer.infrared and interceptor is not None:
+            ball_to_interceptor = math.hypot(ball.x_m - interceptor.x_m, ball.y_m - interceptor.y_m)
+            self.min_interceptor_dist = min(self.min_interceptor_dist, ball_to_interceptor)
+            if ball_to_interceptor < 0.8:
+                reward -= 0.08 * (1.0 - ball_to_interceptor / 0.8)
 
-        # 3. Zone & Foul penalties (per simulation step, matching scoreboard rules)
+        # 6. Striker receiving shaping after kick
+        if self.ball_area != "PASSER" and ball.x_m > PASSER_AREA_RIGHT:
+            if ball_to_striker < 1.2:
+                reward += 0.08 * (1.0 - ball_to_striker / 1.2)
+            if ball.x_m > striker.x_m + 0.15:
+                reward -= 0.15
+
+        # 7. Zone penalties (passer & striker must stay inside their areas)
         reward -= self._out_of_area_penalty(passer, PASSER_AREA_LEFT, PASSER_AREA_RIGHT, MIN_Y, MAX_Y)
         reward -= self._out_of_area_penalty(striker, STRIKER_AREA_LEFT, STRIKER_AREA_RIGHT, MIN_Y, MAX_Y)
 
-        # 4. ball leaves passer area & enters striker area
-        if ball.x_m > PASSER_AREA_RIGHT and self.ball_area == "PASSER":
-            reward += 8.0 * ball.vx_mps
-            self.ball_area = "INTERCEPTOR"
-            print("interceptor")
-        elif ball.x_m > STRIKER_AREA_LEFT and self.ball_area == "INTERCEPTOR":
-            reward += 20.0 * ball.vx_mps
+        # 8. Striker Area entry milestone (only if ball was actually kicked)
+        if ball.x_m > STRIKER_AREA_LEFT and self.ball_area == "KICKED":
+            clearance_bonus = 5.0 * min(self.min_interceptor_dist, 1.5)
+            reward += 40.0 + clearance_bonus
             self.ball_area = "STRIKER"
-            print("striker")
 
-        # 5. Terminal rewards & penalties
+        # 9. Terminal rewards & penalties
         if striker.infrared:
-            # Pass completed! (Episode ends as soon as striker gains possession)
-            reward += 100.0
-        elif terminated:
-            # Intercepted, ball left field, entered goal area, ball stalled, or timeout
-            reward -= 0.0
+            clearance_bonus = 20.0 * min(self.min_interceptor_dist, 1.5)
+            reward += 200.0 + clearance_bonus
+        elif terminated or truncated:
+            if reason == "blue_in_opponent_goal_area":
+                reward -= 100.0
+            elif self.ball_area == "PASSER":
+                # Never kicked the ball -> severe penalty
+                reward -= 80.0
+            else:
+                # Kicked, but missed/intercepted -> mild penalty so kicking still beats holding
+                reward -= 10.0
 
         return float(reward)
 

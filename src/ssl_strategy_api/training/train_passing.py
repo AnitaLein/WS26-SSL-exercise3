@@ -5,6 +5,8 @@ from stable_baselines3.common.callbacks import CheckpointCallback
 from stable_baselines3.common.vec_env import VecMonitor, SubprocVecEnv
 
 from ssl_strategy_api.strategies.exercise3_yellow import InterceptorStrategy
+from ssl_strategy_api.strategies.exercise3_yellow_new import InterceptorStrategyNew
+from ssl_strategy_api.strategies.exercise3_yellow_sophisticated import InterceptorStrategySophisticated
 from ssl_strategy_api.training.passing_env import PassingEnv
 
 RUN_NAME = "passing_sac"
@@ -12,13 +14,13 @@ TOTAL_TIMESTEPS = 2_000_000
 MODEL_PATH = Path(__file__).parents[1] / "strategies" / RUN_NAME
 ENV_CONFIGS = [
     dict(yellow_strategy=InterceptorStrategy(), action_repeat=3),
-    dict(yellow_strategy=InterceptorStrategy(), action_repeat=3),
-    dict(yellow_strategy=InterceptorStrategy(), action_repeat=3),
-    dict(yellow_strategy=InterceptorStrategy(), action_repeat=3),
-    dict(yellow_strategy=InterceptorStrategy(), action_repeat=3),
-    dict(yellow_strategy=InterceptorStrategy(), action_repeat=3),
-    dict(yellow_strategy=InterceptorStrategy(), action_repeat=3),
-    dict(yellow_strategy=InterceptorStrategy(), action_repeat=3),
+    dict(yellow_strategy=InterceptorStrategyNew(), action_repeat=3),
+    dict(yellow_strategy=InterceptorStrategyNew(), action_repeat=3),
+    dict(yellow_strategy=InterceptorStrategySophisticated(), action_repeat=3),
+    dict(yellow_strategy=InterceptorStrategySophisticated(), action_repeat=3),
+    dict(yellow_strategy=InterceptorStrategySophisticated(), action_repeat=3),
+    dict(yellow_strategy=InterceptorStrategySophisticated(), action_repeat=3),
+    dict(yellow_strategy=InterceptorStrategySophisticated(), action_repeat=3),
 ]
 
 def make_env(config):
@@ -34,7 +36,7 @@ def main():
     model = SAC(
         "MlpPolicy",
         vec_env,
-        buffer_size=300_000,
+        buffer_size=500_000,
         learning_starts=50_000,
         train_freq=1,
         gradient_steps=8,
