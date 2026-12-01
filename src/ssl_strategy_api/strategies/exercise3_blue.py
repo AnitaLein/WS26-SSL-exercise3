@@ -565,6 +565,8 @@ class StrikerStrategy:
                 
 
         if self.phase == "SHOOTING":
+            self.steady_steps = 0
+            self.distance_reposition = 1.0
             intent = RobotIntent(
                 vx_mps=0.0,
                 vy_mps=0.0,
