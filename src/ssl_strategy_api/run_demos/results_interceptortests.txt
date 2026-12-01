@@ -95,3 +95,40 @@
     fake_dribble    |  100 |  100.0% |    0.0% |    0.0% |    0 |     0 |  1.70s
     lead_pass       |  100 |   90.0% |    0.0% |   10.0% |    0 |     0 |  1.84s
     endurance_60s   |  163 |   71.2% |    2.5% |   26.4% |    0 |     0 |    -  
+
+
+
+NEW TESTS:
+    USE_PASSER_HEADING = True
+    WAIT_IN_MIDDLE_OF_PASSING_LANES = True
+    Count Name                      Group
+    ----- ----                      -----
+    70 Episode ended: out_of_bounds
+    25 Episode ended: interception
+    11 Episode ended: stationary 
+    11 Episode ended: timeout
+
+    USE_PASSER_HEADING = False
+    WAIT_IN_MIDDLE_OF_PASSING_LANES = True
+    Count Name                      Group
+    ----- ----                      -----
+    47 Episode ended: interception
+    43 Episode ended: out_of_bounds
+    12 Episode ended: timeout
+    8 Episode ended: stationary
+
+    USE_PASSER_HEADING = True
+    WAIT_IN_MIDDLE_OF_PASSING_LANES = False
+    Count Name                      Group
+    ----- ----                      -----
+    54 Episode ended: out_of_bounds
+    21 Episode ended: interception
+    13 Episode ended: timeout
+    10 Episode ended: stationary
+
+    USE_PASSER_HEADING = False
+    WAIT_IN_MIDDLE_OF_PASSING_LANES = False
+    55 Episode ended: out_of_bounds
+    15 Episode ended: interception
+    14 Episode ended: stationary
+    13 Episode ended: timeout
