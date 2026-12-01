@@ -350,7 +350,7 @@ class PasserStrategy:
 
         px0, px1, py0, py1 = self.passer_area
         target_y = clamp(ty, py0 + POS_Y_MARGIN, py1 - POS_Y_MARGIN)
-        target_x = clamp(px1 - 0.20, px0 + 0.35, px1 - 0.14)
+        target_x = clamp(px1 - 0.30, px0 + 0.35, px1 - 0.14)
 
         dx = target_x - passer.x_m
         dy = target_y - passer.y_m
@@ -523,7 +523,7 @@ class StrikerStrategy:
                 else:
                 # Pass has already been attempted and is no longer a fast incoming shot -> approach/recover
                     self.phase = "MOVE_TO_FREE_AREA" 
-        print(f"Striker phase: {self.phase}, has_ball: {has_ball}, ball_in_striker_area: {ball_in_striker_area}, pass_shot_incoming: {pass_shot_incoming}")
+        #print(f"Striker phase: {self.phase}, has_ball: {has_ball}, ball_in_striker_area: {ball_in_striker_area}, pass_shot_incoming: {pass_shot_incoming}")
 
         self.aim_steps = 0
 
