@@ -40,7 +40,7 @@ GOAL_HALF_WIDTH = 0.45
 STRIKER_KICK_SPEED = 5.0
 STRIKER_AIM_TOL = 0.10
 STRIKER_AIM_STEPS = 4
-
+goal_x = 4.5
 
 @dataclass
 class ExecState:
@@ -389,11 +389,17 @@ class StrikerStrategy:
         self.aim_steps = 0
         self.pass_attempted = False
         self.phase = "MOVE_TO_FREE_AREA"
+        self.steady_steps = 0
+        self.distance_reposition = 1.0
+        self.aim_y = 0.0
 
     def reset(self, seed=None) -> None:
         self.aim_steps = 0
         self.phase = "MOVE_TO_FREE_AREA"
         self.pass_attempted = False
+        self.steady_steps = 0
+        self.distance_reposition = 1.0
+        self.aim_y = 0.0
 
     def _move_to_point(
         self,
@@ -441,24 +447,28 @@ class StrikerStrategy:
             return {sid: RobotIntent()}
 
         x0, x1, y0, y1 = self.striker_area
-        dist = math.hypot(b.x_m - striker.x_m, b.y_m - striker.y_m)
         ball_speed = math.hypot(b.vx_mps, b.vy_mps)
         ball_in_striker_area = (x0 <= b.x_m <= x1) and (y0 <= b.y_m <= y1)
-        has_ball = bool(striker.infrared) or (dist < 0.21 and ball_in_striker_area)
+        has_ball = bool(striker.infrared)
         pass_shot_incoming = (ball_speed > 0.70) and (b.vx_mps > 0.35) and (b.x_m >= -1.6)
         if pass_shot_incoming or has_ball:
             self.pass_attempted = True
 
-        if has_ball:
-            self.phase = "SHOOT_BALL"
+        if striker.infrared:
+            self.phase = "CARRY"
+            if self.distance_reposition < 0.4 and self.phase == "CARRY":
+                self.phase = "TURNING"
+            if self.steady_steps >= 2:
+                self.phase = "SHOOTING"
         else:
-            if self.pass_attempted:
-                self.phase = "POSITION_TO_CATCH"
-            elif ball_in_striker_area:
-                self.phase = "APPROACH_BALL"
+            if ball_in_striker_area:
+                self.phase = "APPROACH"
             else:
+                if self.pass_attempted:
+                    self.phase = "POSITION_TO_CATCH"
+                else:
                 # Pass has already been attempted and is no longer a fast incoming shot -> approach/recover
-                self.phase = "MOVE_TO_FREE_AREA" 
+                    self.phase = "MOVE_TO_FREE_AREA" 
         print(f"Striker phase: {self.phase}, has_ball: {has_ball}, ball_in_striker_area: {ball_in_striker_area}, pass_shot_incoming: {pass_shot_incoming}")
 
         self.aim_steps = 0
@@ -493,42 +503,76 @@ class StrikerStrategy:
             return {sid: intent}
 
         if self.phase == "POSITION_TO_CATCH":
-            # 2. Ball moving right toward / through striker_area: cut to projected crossing point
-            if ball_speed > 0.45 and b.vx_mps > 0.25:
-                # Projected crossing point of ball with vertical line at x = receiving_x
-                # prefered receving depth is 0.75 m, 0.4 is minimum and 0.45 from the right 
-                rec_x = clamp(x0 + 0.75, x0 + 0.40, x1 - 0.45)
-                # if ball is left of rec_x
-                if b.x_m < rec_x:
-                    # time until ball reaches rec_x, clamped to [0.02, 0.85] seconds to avoid overshooting or undershooting
-                    t_cross = clamp((rec_x - b.x_m) / b.vx_mps, 0.02, 0.85)
-                    # projected crossing point of ball with vertical line at x = rec_x
-                    gx = clamp(b.x_m + b.vx_mps * t_cross, x0 + 0.30, x1 - 0.30)
-                    gy = clamp(b.y_m + b.vy_mps * t_cross, y0 + 0.30, y1 - 0.30)
-                else:
-                    # ball is already right of rec_x, so just move to a point in front of the ball with a small lead
-                    # lead is the look ahaed time 
-                    lead = clamp(0.10 + 0.015 * ball_speed, 0.10, 0.20)
-                    gx = clamp(b.x_m + b.vx_mps * lead, x0 + 0.30, x1 - 0.30)
-                    gy = clamp(b.y_m + b.vy_mps * lead, y0 + 0.30, y1 - 0.30)
-            # 3. Ball inside striker_area and slow/loose: approach directly inside safe bounds
-            elif ball_in_striker_area:
-                lead = 0.05 if ball_speed > 0.25 else 0.0
-                gx = clamp(b.x_m + b.vx_mps * lead, x0 + 0.30, x1 - 0.30)
-                gy = clamp(b.y_m + b.vy_mps * lead, y0 + 0.30, y1 - 0.30)
-            # 4. Before pass arrives: stage on side of striker_area away from interceptor
+            gx = clamp(x0 + 1.0, x0 + 0.40, x1 - 0.45)
+            if abs(b.vx_mps) > 0.25 and b.x_m < gx:
+                # t_ctross time of crossing
+                t_cross = clamp((gx - b.x_m) / b.vx_mps, 0.02, 0.85)
+                target_y = b.y_m + b.vy_mps * t_cross
             else:
-                opp = state.robots_yellow.get(1)
-                gx = clamp(x0 + 0.75, x0 + 0.45, x1 - 0.45)
-                if opp is not None:
-                    gy = (y0 + 0.95) if opp.y_m >= 0.0 else (y1 - 0.95)
-                else:
-                    gy = 0.0
-                gy = clamp(gy, y0 + 0.55, y1 - 0.55)
+                target_y = b.y_m
+            gy = clamp(target_y, y0 + 0.35, y1 - 0.35)
             return {sid: self._move_to_point(striker, gx, gy, b.x_m, b.y_m)}
 
-        if self.phase == "SHOOT_BALL":
-            return {sid: RobotIntent()}
+        if self.phase == "CARRY":
+            goalie = state.robots_yellow.get(0)
+            dx_reposition = 3 - striker.x_m
+            dy_reposition = 0 - striker.y_m
+            dx_goal = goal_x - striker.x_m
+            dy_goal = 0 - striker.y_m
+            self.distance_reposition = (dx_reposition * dx_reposition + dy_reposition * dy_reposition) ** 0.5 # calc the euclidian distance to the shooting position
+            speed_reposition = min(2.0, max(0.3, 4.0 * self.distance_reposition))
+            target_angle_goal = math.atan2(dy_goal, dx_goal)
+            angle_to_goal = target_angle_goal - striker.heading_rad
+            angle_to_goal = math.atan2(math.sin(angle_to_goal), math.cos(angle_to_goal)) # choosing the smallest error
+
+            intent = RobotIntent(
+                vx_mps = speed_reposition * dx_reposition / self.distance_reposition,
+                vy_mps = speed_reposition * dy_reposition / self.distance_reposition,
+                angular_velocity_rad_s = max(-3, min(3, 8 * angle_to_goal)),
+                dribbler = True
+                )
+            
+            if self.distance_reposition < 0.4:
+                if abs(goalie.y_m) > 1.0:
+                    self.aim_y = 0.0
+                elif goalie.y_m < 0:
+                    self.aim_y = 0.35
+                else:
+                    self.aim_y = -0.35
+            return {sid: intent}
+    
+        if self.phase == "TURNING":
+            dx_goal = 4.5 - striker.x_m
+            dy_goal = self.aim_y - striker.y_m
+            target_angle_goal = math.atan2(dy_goal, dx_goal)
+            angle_to_goal = target_angle_goal - striker.heading_rad
+            angle_to_goal = math.atan2(math.sin(angle_to_goal), math.cos(angle_to_goal)) # choosing the smallest error
+            speed = math.hypot(striker.vx_mps or 0.0, striker.vy_mps or 0.0)
+            turning = abs(striker.angular_velocity_rad_s or 0.0)
+            aligned = abs(angle_to_goal) < 0.075
+            calm = speed < 0.075 and turning < 0.15
+
+            intent = RobotIntent(
+                angular_velocity_rad_s = max(-3, min(3, 8 * angle_to_goal)),
+                dribbler=True
+                )
+
+            if aligned and calm:
+                self.steady_steps += 1
+            else:
+                self.steady_steps = 0
+            return {sid: intent}
+                
+
+        if self.phase == "SHOOTING":
+            intent = RobotIntent(
+                vx_mps=0.0,
+                vy_mps=0.0,
+                angular_velocity_rad_s=0.0,
+                kick_speed_mps=STRIKER_KICK_SPEED,
+                dribbler=False,
+            )
+            return {sid: intent}
 
 
     
