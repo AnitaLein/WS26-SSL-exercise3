@@ -57,6 +57,7 @@ class ExecState:
 
 
 def clamp(val: float, low: float, high: float) -> float:
+    # Clamp `val` to the range [low, high].
     return max(low, min(high, val))
 
 
@@ -386,92 +387,148 @@ class StrikerStrategy:
     def __init__(self, striker_area: tuple[float, float, float, float] = STRIKER_AREA):
         self.striker_area = striker_area
         self.aim_steps = 0
+        self.pass_attempted = False
+        self.phase = "MOVE_TO_FREE_AREA"
 
     def reset(self, seed=None) -> None:
         self.aim_steps = 0
+        self.phase = "MOVE_TO_FREE_AREA"
+        self.pass_attempted = False
 
-    def _pick_goal_target(self, state: WorldState) -> tuple[float, float]:
-        max_gy = max(0.05, GOAL_HALF_WIDTH - 0.12)
-        for opp in state.robots_yellow.values():
-            if opp.x_m > GOAL_X - 1.2 and abs(opp.y_m) <= GOAL_HALF_WIDTH + 0.4:
-                return GOAL_X, clamp(-max_gy if opp.y_m >= 0.0 else max_gy, -max_gy, max_gy)
-        return GOAL_X, 0.0
+    def _move_to_point(
+        self,
+        r,
+        gx: float,
+        gy: float,
+        face_x: float,
+        face_y: float,
+        max_move_cap: float | None = None,
+    ) -> RobotIntent:
+        x0, x1, y0, y1 = self.striker_area
+        gx = clamp(gx, x0 + 0.30, x1 - 0.25)
+        gy = clamp(gy, y0 + 0.35, y1 - 0.35)
+
+        dx, dy = gx - r.x_m, gy - r.y_m
+        dist = math.hypot(dx, dy)
+        if dist < 0.03:
+            vx, vy = 0.0, 0.0
+        else:
+            gain = 4.2 if dist < 0.25 else 7.5
+            cap = MAX_STRIKER_SPEED if max_move_cap is None else min(MAX_STRIKER_SPEED, max_move_cap)
+            spd = clamp(gain * dist, 0.35, cap)
+            vx, vy = spd * (dx / dist), spd * (dy / dist)
+
+        vx, vy = guard_area(r.x_m, r.y_m, vx, vy, self.striker_area)
+
+        target_angle = math.atan2(face_y - r.y_m, face_x - r.x_m)
+        angle_err = wrap_angle(target_angle - r.heading_rad)
+        turn = clamp(7.5 * angle_err, -MAX_STRIKER_TURN, MAX_STRIKER_TURN)
+
+        return RobotIntent(
+            vx_mps=vx,
+            vy_mps=vy,
+            angular_velocity_rad_s=turn,
+            dribbler=True,
+            kick_speed_mps=0.0,
+        )
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         sid = config.controlled_robot_ids[0]
-        r = state.robots_blue.get(sid)
+        striker = state.robots_blue.get(sid)
         b = state.ball
-        if r is None or b is None:
+        if striker is None or b is None:
             self.reset()
             return {sid: RobotIntent()}
 
         x0, x1, y0, y1 = self.striker_area
-        dist = math.hypot(b.x_m - r.x_m, b.y_m - r.y_m)
+        dist = math.hypot(b.x_m - striker.x_m, b.y_m - striker.y_m)
         ball_speed = math.hypot(b.vx_mps, b.vy_mps)
         ball_in_striker_area = (x0 <= b.x_m <= x1) and (y0 <= b.y_m <= y1)
-        has_ball = bool(r.infrared) or (dist < 0.21 and ball_in_striker_area)
+        has_ball = bool(striker.infrared) or (dist < 0.21 and ball_in_striker_area)
+        pass_shot_incoming = (ball_speed > 0.70) and (b.vx_mps > 0.35) and (b.x_m >= -1.6)
+        if pass_shot_incoming or has_ball:
+            self.pass_attempted = True
 
-        # 1. Caught / holding ball: reposition inside striker_area while aiming at goal, then shoot
         if has_ball:
-            return { sid: RobotIntent(
-                    vx_mps=0.0,
-                    vy_mps=0.0,
-                    angular_velocity_rad_s=0.0,
-                    dribbler=True,
-                    kick_speed_mps=0.0,
-                )
-            }
+            self.phase = "SHOOT_BALL"
+        else:
+            if self.pass_attempted:
+                self.phase = "POSITION_TO_CATCH"
+            elif ball_in_striker_area:
+                self.phase = "APPROACH_BALL"
+            else:
+                # Pass has already been attempted and is no longer a fast incoming shot -> approach/recover
+                self.phase = "MOVE_TO_FREE_AREA" 
+        print(f"Striker phase: {self.phase}, has_ball: {has_ball}, ball_in_striker_area: {ball_in_striker_area}, pass_shot_incoming: {pass_shot_incoming}")
 
         self.aim_steps = 0
 
-        # 2. Ball moving right toward / through striker_area: cut to projected crossing point
-        if ball_speed > 0.45 and b.vx_mps > 0.25:
-            rec_x = clamp(x0 + 0.75, x0 + 0.40, x1 - 0.45)
-            if b.x_m < rec_x:
-                t_cross = clamp((rec_x - b.x_m) / b.vx_mps, 0.02, 0.85)
-                gx = clamp(b.x_m + b.vx_mps * t_cross, x0 + 0.30, x1 - 0.30)
-                gy = clamp(b.y_m + b.vy_mps * t_cross, y0 + 0.30, y1 - 0.30)
-            else:
-                lead = clamp(0.10 + 0.015 * ball_speed, 0.10, 0.20)
-                gx = clamp(b.x_m + b.vx_mps * lead, x0 + 0.30, x1 - 0.30)
-                gy = clamp(b.y_m + b.vy_mps * lead, y0 + 0.30, y1 - 0.30)
-        # 3. Ball inside striker_area and slow/loose: approach directly inside safe bounds
-        elif ball_in_striker_area:
-            lead = 0.05 if ball_speed > 0.25 else 0.0
-            gx = clamp(b.x_m + b.vx_mps * lead, x0 + 0.30, x1 - 0.30)
-            gy = clamp(b.y_m + b.vy_mps * lead, y0 + 0.30, y1 - 0.30)
-        # 4. Before pass arrives: stage on side of striker_area away from interceptor
-        else:
-            opp = state.robots_yellow.get(1)
+        # 1. Move to free area (only before pass is attempted)
+        if self.phase == "MOVE_TO_FREE_AREA":
+            interceptor = state.robots_yellow.get(1)
             gx = clamp(x0 + 0.75, x0 + 0.45, x1 - 0.45)
-            if opp is not None:
-                gy = (y0 + 0.95) if opp.y_m >= 0.0 else (y1 - 0.95)
+            if interceptor is not None:
+                gy = (y0 + 1.5) if interceptor.y_m >= 0.0 else (y1 - 1.5) #go to the opposite side of the interceptor
             else:
                 gy = 0.0
-            gy = clamp(gy, y0 + 0.55, y1 - 0.55)
+            return {sid: self._move_to_point(striker, gx, gy, b.x_m, b.y_m)}
+        
+        if self.phase == "APPROACH":
+            dx = state.ball.x_m - striker.x_m
+            dy = state.ball.y_m - striker.y_m
+            distance = (dx * dx + dy * dy) ** 0.5                                   # calc the euclidian distance to the ball position
+            target_angle = math.atan2(dy, dx)                                       # calc the direction vector to the ball
+            angle_error = target_angle - striker.heading_rad                          # calc the difference in the direction vector and robo's heading
+            angle_error = math.atan2(math.sin(angle_error), math.cos(angle_error))  # choosing the smallest error
+            speed_approach = min(2.0, max(0.3, 4.0 * distance))
 
-        dx, dy = gx - r.x_m, gy - r.y_m
-        d = math.hypot(dx, dy)
-        if d < 0.02:
-            vx, vy = 0.0, 0.0
-        else:
-            gain = 4.2 if d < 0.25 else 8.5
-            spd = clamp(gain * d, 0.55, MAX_STRIKER_SPEED)
-            vx, vy = spd * (dx / d), spd * (dy / d)
+            intent = RobotIntent(
+            vx_mps = speed_approach * dx / distance,
+            vy_mps = speed_approach * dy / distance,
+            angular_velocity_rad_s = max(-3, min(3, 4 * angle_error)),
+            dribbler = distance < 0.3)
 
-        vx, vy = guard_area(r.x_m, r.y_m, vx, vy, self.striker_area)
+            if striker.infrared:
+                self.phase = "SHOOT_BALL"
+            return {sid: intent}
 
-        face = math.atan2(b.y_m - r.y_m, b.x_m - r.x_m)
-        turn = clamp(
-            9.0 * wrap_angle(face - r.heading_rad), -MAX_STRIKER_TURN, MAX_STRIKER_TURN
-        )
+        if self.phase == "POSITION_TO_CATCH":
+            # 2. Ball moving right toward / through striker_area: cut to projected crossing point
+            if ball_speed > 0.45 and b.vx_mps > 0.25:
+                # Projected crossing point of ball with vertical line at x = receiving_x
+                # prefered receving depth is 0.75 m, 0.4 is minimum and 0.45 from the right 
+                rec_x = clamp(x0 + 0.75, x0 + 0.40, x1 - 0.45)
+                # if ball is left of rec_x
+                if b.x_m < rec_x:
+                    # time until ball reaches rec_x, clamped to [0.02, 0.85] seconds to avoid overshooting or undershooting
+                    t_cross = clamp((rec_x - b.x_m) / b.vx_mps, 0.02, 0.85)
+                    # projected crossing point of ball with vertical line at x = rec_x
+                    gx = clamp(b.x_m + b.vx_mps * t_cross, x0 + 0.30, x1 - 0.30)
+                    gy = clamp(b.y_m + b.vy_mps * t_cross, y0 + 0.30, y1 - 0.30)
+                else:
+                    # ball is already right of rec_x, so just move to a point in front of the ball with a small lead
+                    # lead is the look ahaed time 
+                    lead = clamp(0.10 + 0.015 * ball_speed, 0.10, 0.20)
+                    gx = clamp(b.x_m + b.vx_mps * lead, x0 + 0.30, x1 - 0.30)
+                    gy = clamp(b.y_m + b.vy_mps * lead, y0 + 0.30, y1 - 0.30)
+            # 3. Ball inside striker_area and slow/loose: approach directly inside safe bounds
+            elif ball_in_striker_area:
+                lead = 0.05 if ball_speed > 0.25 else 0.0
+                gx = clamp(b.x_m + b.vx_mps * lead, x0 + 0.30, x1 - 0.30)
+                gy = clamp(b.y_m + b.vy_mps * lead, y0 + 0.30, y1 - 0.30)
+            # 4. Before pass arrives: stage on side of striker_area away from interceptor
+            else:
+                opp = state.robots_yellow.get(1)
+                gx = clamp(x0 + 0.75, x0 + 0.45, x1 - 0.45)
+                if opp is not None:
+                    gy = (y0 + 0.95) if opp.y_m >= 0.0 else (y1 - 0.95)
+                else:
+                    gy = 0.0
+                gy = clamp(gy, y0 + 0.55, y1 - 0.55)
+            return {sid: self._move_to_point(striker, gx, gy, b.x_m, b.y_m)}
 
-        return {
-            sid: RobotIntent(
-                vx_mps=vx,
-                vy_mps=vy,
-                angular_velocity_rad_s=turn,
-                dribbler=True,
-                kick_speed_mps=0.0,
-            )
-        }
+        if self.phase == "SHOOT_BALL":
+            return {sid: RobotIntent()}
+
+
+    
