@@ -1,23 +1,22 @@
+import math
 from typing import Mapping
 
 import numpy as np
-import math
 
 from ssl_strategy_api import MAX_KICK_SPEED_MPS
-from ssl_strategy_api.models import WorldState, RobotIntent
-
-
+from ssl_strategy_api.models import RobotIntent, WorldState
 
 OBS_DIM = 29
-ACT_DIM = 6
+ACT_DIM = 3  # (u_x, u_y) -> target in STRIKER_AREA; u_kick -> pass-now preference
+
 MAX_SPEED = 2.0
 MAX_ANGULAR_SPEED = 3.0
 FIELD_SCALE = 4.5
 NEAR_SCALE = 7.5
+GOAL_LINE_X = 4.5
 
 PASSER_ID = 0
 STRIKER_ID = 1
-INTERCEPTOR_ID = 0
 
 PASSER_AREA_LEFT = -3.5
 PASSER_AREA_RIGHT = -1.5
@@ -28,94 +27,130 @@ STRIKER_AREA_RIGHT = 3.5
 MIN_Y = -3.0
 MAX_Y = 3.0
 
-def build_obs(state: WorldState):
-    """ convert a worldstate into the feature vector """
 
+def find_interceptor(state: WorldState):
+    """Return the yellow interceptor (non-goalkeeper) regardless of robot ID."""
+    if not state.robots_yellow:
+        return None
+    field_opps = [r for r in state.robots_yellow.values() if r.x_m < GOAL_LINE_X - 0.6]
+    if field_opps:
+        return min(field_opps, key=lambda r: abs(r.x_m))
+    return next(iter(state.robots_yellow.values()))
+
+
+def action_to_striker_target(
+    action: np.ndarray, edge_margin: float = 0.35
+) -> tuple[float, float, float]:
+    """
+    Map SAC action in [-1, 1]^3 to:
+      - target_x in STRIKER_AREA (with margin)
+      - target_y in [MIN_Y + edge_margin, MAX_Y - edge_margin]
+      - kick_pref in [0.0, 1.0] (1.0 = SAC prefers kicking now)
+    """
+    ax = float(np.clip(action[0], -1.0, 1.0))
+    ay = float(np.clip(action[1], -1.0, 1.0))
+    ak = float(np.clip(action[2], -1.0, 1.0)) if len(action) >= 3 else 0.0
+
+    x_low = STRIKER_AREA_LEFT + 0.25
+    x_high = STRIKER_AREA_RIGHT - 0.35
+    y_low = MIN_Y + edge_margin
+    y_high = MAX_Y - edge_margin
+
+    tx = x_low + 0.5 * (ax + 1.0) * (x_high - x_low)
+    ty = y_low + 0.5 * (ay + 1.0) * (y_high - y_low)
+    kick_pref = 0.5 * (ak + 1.0)
+    return tx, ty, kick_pref
+
+
+def build_obs(state: WorldState) -> np.ndarray:
+    """Convert a WorldState into the 29-D feature vector with safe None guards."""
     features = np.zeros(OBS_DIM, dtype=np.float32)
 
     passer = state.robots_blue.get(PASSER_ID)
     striker = state.robots_blue.get(STRIKER_ID)
     ball = state.ball
-    interceptor = state.robots_yellow.get(INTERCEPTOR_ID)
+    interceptor = find_interceptor(state)
 
-    features[0] = (passer.x_m - PASSER_AREA_LEFT) / FIELD_SCALE  # passer's distance to the left area boundary
-    features[1] = (PASSER_AREA_RIGHT - passer.x_m) / FIELD_SCALE  # passer's distance to the right area boundary
-    features[2] = (MAX_Y - passer.y_m) / FIELD_SCALE  # passer's distance to the upper area boundary
-    features[3] = (passer.y_m + MAX_Y) / FIELD_SCALE  # passer's distance to the lower area boundary
+    if passer is None or striker is None or ball is None:
+        return features
+
+    features[0] = (passer.x_m - PASSER_AREA_LEFT) / FIELD_SCALE
+    features[1] = (PASSER_AREA_RIGHT - passer.x_m) / FIELD_SCALE
+    features[2] = (MAX_Y - passer.y_m) / FIELD_SCALE
+    features[3] = (passer.y_m + MAX_Y) / FIELD_SCALE
     features[4] = passer.vx_mps / MAX_SPEED
     features[5] = passer.vy_mps / MAX_SPEED
     features[6] = passer.angular_velocity_rad_s / MAX_ANGULAR_SPEED
 
-    features[7] = (striker.x_m - STRIKER_AREA_LEFT) / FIELD_SCALE  # striker's distance to the left area boundary
-    features[8] = (STRIKER_AREA_RIGHT - striker.x_m) / FIELD_SCALE  # striker's distance to the right area boundary
-    features[9] = (MAX_Y - striker.y_m) / FIELD_SCALE  # striker's distance to the upper area boundary
-    features[10] = (striker.y_m + MAX_Y) / FIELD_SCALE  # striker's distance to the lower area boundary
+    features[7] = (striker.x_m - STRIKER_AREA_LEFT) / FIELD_SCALE
+    features[8] = (STRIKER_AREA_RIGHT - striker.x_m) / FIELD_SCALE
+    features[9] = (MAX_Y - striker.y_m) / FIELD_SCALE
+    features[10] = (striker.y_m + MAX_Y) / FIELD_SCALE
     features[11] = striker.vx_mps / MAX_SPEED
     features[12] = striker.vy_mps / MAX_SPEED
     features[13] = striker.angular_velocity_rad_s / MAX_ANGULAR_SPEED
 
-    features[14] = passer.infrared # passer has ball flag
-    features[15] = (ball.x_m - striker.x_m) / NEAR_SCALE # ball's x-position relative to striker
-    features[16] = (ball.y_m - striker.y_m) / NEAR_SCALE # ball's y-position relative to striker
-    features[17] = math.hypot(ball.x_m - striker.x_m, ball.y_m - striker.y_m) / NEAR_SCALE # ball's distance to striker
-    features[18] = ball.vx_mps / MAX_KICK_SPEED_MPS # ball's x-speed
-    features[19] = ball.vy_mps / MAX_KICK_SPEED_MPS # ball's y-speed
+    features[14] = float(bool(passer.infrared))
+    features[15] = (ball.x_m - striker.x_m) / NEAR_SCALE
+    features[16] = (ball.y_m - striker.y_m) / NEAR_SCALE
+    features[17] = math.hypot(ball.x_m - striker.x_m, ball.y_m - striker.y_m) / NEAR_SCALE
+    features[18] = ball.vx_mps / MAX_KICK_SPEED_MPS
+    features[19] = ball.vy_mps / MAX_KICK_SPEED_MPS
 
-    dx_interceptor = (interceptor.x_m - passer.x_m)
-    dy_interceptor = (interceptor.y_m - passer.y_m)
-    angle_interceptor = math.atan2(dy_interceptor, dx_interceptor)
-    features[20] = math.hypot(dx_interceptor, dy_interceptor) / NEAR_SCALE
-    features[21] = math.atan2(math.sin(angle_interceptor - passer.heading_rad),
-                             math.cos(angle_interceptor - passer.heading_rad)) / math.pi # passer angle to interceptor relative to current heading
-    features[22] = interceptor.vx_mps / MAX_SPEED
-    features[23] = interceptor.vy_mps / MAX_SPEED
+    if interceptor is not None:
+        dx_interceptor = interceptor.x_m - passer.x_m
+        dy_interceptor = interceptor.y_m - passer.y_m
+        angle_interceptor = math.atan2(dy_interceptor, dx_interceptor)
+        features[20] = math.hypot(dx_interceptor, dy_interceptor) / NEAR_SCALE
+        features[21] = (
+            math.atan2(
+                math.sin(angle_interceptor - passer.heading_rad),
+                math.cos(angle_interceptor - passer.heading_rad),
+            )
+            / math.pi
+        )
+        features[22] = interceptor.vx_mps / MAX_SPEED
+        features[23] = interceptor.vy_mps / MAX_SPEED
 
-    dx_striker = (striker.x_m - passer.x_m)
-    dy_striker = (striker.y_m - passer.y_m)
+    dx_striker = striker.x_m - passer.x_m
+    dy_striker = striker.y_m - passer.y_m
     angle_striker = math.atan2(dy_striker, dx_striker)
     features[24] = math.hypot(dx_striker, dy_striker) / NEAR_SCALE
-    features[25] = math.atan2(math.sin(angle_striker - passer.heading_rad),
-                             math.cos(angle_striker - passer.heading_rad)) / math.pi # passer angle to striker relative to current heading
+    features[25] = (
+        math.atan2(
+            math.sin(angle_striker - passer.heading_rad),
+            math.cos(angle_striker - passer.heading_rad),
+        )
+        / math.pi
+    )
 
-    dx_striker_ball = (ball.x_m - striker.x_m)
-    dy_striker_ball = (ball.y_m - striker.y_m)
+    dx_striker_ball = ball.x_m - striker.x_m
+    dy_striker_ball = ball.y_m - striker.y_m
     angle_striker_ball = math.atan2(dy_striker_ball, dx_striker_ball)
     features[26] = math.hypot(dx_striker_ball, dy_striker_ball) / NEAR_SCALE
-    features[27] = math.atan2(math.sin(angle_striker_ball - striker.heading_rad),
-                              math.cos(
-                                  angle_striker_ball - striker.heading_rad)) / math.pi  # striker angle to ball relative to current heading
+    features[27] = (
+        math.atan2(
+            math.sin(angle_striker_ball - striker.heading_rad),
+            math.cos(angle_striker_ball - striker.heading_rad),
+        )
+        / math.pi
+    )
     features[28] = striker.angular_velocity_rad_s / MAX_ANGULAR_SPEED
     return features
 
-def passer_intent(action: np.ndarray) -> Mapping[int, RobotIntent]:
+
+def passer_intent(
+    action: np.ndarray, kick_threshold: float = 0.15
+) -> Mapping[int, RobotIntent]:
+    """Compatibility helper if any external script imports passer_intent."""
+    _, _, kick_pref = action_to_striker_target(action)
+    kick_speed = (0.65 * MAX_KICK_SPEED_MPS) if kick_pref > (0.5 * (1.0 + kick_threshold)) else 0.0
     return {
         PASSER_ID: RobotIntent(
-        vx_mps = float(action[0]) * MAX_SPEED,
-        vy_mps = float(action[1]) * MAX_SPEED,
-        angular_velocity_rad_s = float(action[2]) * MAX_ANGULAR_SPEED,
-        dribbler = float(action[3]) <= -0.1,
-        kick_speed_mps = np.clip(float(action[3]) * MAX_KICK_SPEED_MPS, 0, MAX_KICK_SPEED_MPS)
-    )}
-
-def striker_intent(action: np.ndarray, state) -> Mapping[int, RobotIntent]:
-    return {
-        STRIKER_ID: RobotIntent(
-        vx_mps = float(action[4]) * MAX_SPEED,
-        vy_mps = float(action[5]) * MAX_SPEED,
-        angular_velocity_rad_s = striker_ang_v(state),
-        dribbler = True
-    )}
-
-def striker_ang_v(state: WorldState) -> float:
-    striker = state.robots_blue.get(STRIKER_ID)
-    ball = state.ball
-
-    dx = ball.x_m - striker.x_m
-    dy = ball.y_m - striker.y_m
-    target_angle = math.atan2(dy, dx)
-
-    angle_error = math.atan2(
-        math.sin(target_angle - striker.heading_rad),
-        math.cos(target_angle - striker.heading_rad),
-    )
-    return float(np.clip(angle_error, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED))
+            vx_mps=0.0,
+            vy_mps=0.0,
+            angular_velocity_rad_s=0.0,
+            dribbler=kick_speed == 0.0,
+            kick_speed_mps=kick_speed,
+        )
+    }

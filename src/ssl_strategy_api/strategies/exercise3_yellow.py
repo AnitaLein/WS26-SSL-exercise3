@@ -7,6 +7,10 @@ from ssl_strategy_api.strategies.goalkeeper import GoalkeeperStrategy
 
 import math
 import numpy as np
+from ssl_strategy_api.strategies.goalkeeper import GoalkeeperStrategy
+
+import math
+import numpy as np
 
 # Put your team name here. It is shown at the top of the evaluation window.
 TEAM_NAME = "Gradient Defenders"
@@ -212,8 +216,10 @@ def rad_towards(robot, ball):
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         return {robot_id: RobotIntent() for robot_id in config.controlled_robot_ids} """
+        return {robot_id: RobotIntent() for robot_id in config.controlled_robot_ids} """
 
 
+class InterceptorStrategy:
 class InterceptorStrategy:
     """Control yellow robot 1 and intercept the pass."""
 

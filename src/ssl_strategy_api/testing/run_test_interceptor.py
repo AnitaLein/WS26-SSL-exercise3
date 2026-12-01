@@ -54,6 +54,7 @@ from ssl_strategy_api.adapters.rsoccer import to_rsoccer_commands
 from ssl_strategy_api.models import RobotIntent, TeamColor, TeamConfig, WorldState
 from ssl_strategy_api.run_demos.run_rsoccer_exercise3 import Exercise3Env
 from ssl_strategy_api.strategies.exercise3_yellow import InterceptorStrategy
+from ssl_strategy_api.testing.benchmark_logger import BenchmarkRecord, log_benchmark
 
 DT = 0.025  # 40 Hz
 PREP_STEPS = int(2.5 / DT)  # 2.5 s positioning window before the pass
@@ -419,6 +420,9 @@ def main() -> None:
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--render", action="store_true")
+    parser.add_argument("--tag", type=str, default="baseline", help="Model/version label for CSV logging.")
+    parser.add_argument("--out-csv", type=str, default="results/benchmark_log.csv", help="Path to shared CSV log.")
+
     args = parser.parse_args()
 
     env = Exercise3Env(render_mode="human" if args.render else None)
@@ -444,6 +448,29 @@ def main() -> None:
         else:
             stats = run_single_pass_scenario(env, interceptor, sc, args.episodes, args.seed)
         print(stats.summary_row(sc))
+        
+        n = max(stats.trials, 1)
+        log_benchmark(
+        BenchmarkRecord(
+            test_suite="interceptor",
+            scenario=sc,
+            model_tag=args.tag,
+            seed=args.seed,
+            trials=stats.trials,
+            pass_through_pct=round(100 * stats.passed_through / n, 2),
+            official_intercept_pct=round(100 * stats.official_interceptions / n, 2),
+            deflected_only_pct=round(100 * stats.deflected_only / n, 2),
+            avg_intercept_time_s=(
+                round(float(np.mean(stats.intercept_times_s)), 3)
+                if stats.intercept_times_s
+                else None
+            ),
+            oob_sideline_pct=round(100 * stats.out_of_bounds / n, 2),
+            yellow_ooa_count=stats.out_of_area_events,
+            yellow_crash_fouls=stats.crash_fouls,
+        ),
+        csv_path=args.out_csv,
+        )
 
     env.close()
 
