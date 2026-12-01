@@ -14,7 +14,7 @@ from ssl_strategy_api.run_demos.run_rsoccer_exercise3 import (
     inside_area, load_strategies, reset_strategies, strategy_commands, team_names,
 )
 
-EVALUATION_SECONDS = 60.0
+EVALUATION_SECONDS = 600.0
 LONG_STATIONARY_SECONDS = 10.0  # ball stationary anywhere on the field
 FOUL_INTERVAL_SECONDS = 2.0
 FOUL_INTERVAL_STEPS = ceil(FOUL_INTERVAL_SECONDS / STEP_SECONDS)

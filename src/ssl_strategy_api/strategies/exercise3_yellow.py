@@ -4,6 +4,7 @@ from typing import Mapping
 
 from ssl_strategy_api import RobotIntent, TeamConfig, WorldState
 from ssl_strategy_api import RobotIntent, TeamColor, TeamConfig, WorldState
+#from ssl_strategy_api import GoalkeeperStrategy
 
 import math
 import numpy as np
@@ -39,6 +40,8 @@ USE_PASSER_HEADING = False                 # read the kick direction from the pa
 WAIT_IN_MIDDLE_OF_PASSING_LANES = True     # False = old behaviour: wait on the ball-striker line
 KICK_READY_MAX_DISTANCE = 0.15            # m, ball centre this close to the passer centre = at the kicker
 KICK_READY_MAX_ANGLE = math.radians(20)   # ball must lie within this angle in front of the passer
+LINE_REACH = 0.12      # m, a slow ball this far behind our zone line can still be won from inside
+LINE_MARGIN = 0.07     # m, closest distance of the robot centre to the zone line while grabbing
 
 # little helpers:
 def clamp_to_interceptor_zone(target_x, target_y):
@@ -122,6 +125,32 @@ def target_in_middle_of_passing_lanes(ball, striker):
     middle_y = 0.5 * (crossing_of_top_lane + crossing_of_bottom_lane)
     return clamp_to_interceptor_zone(BLOCKING_LINE_X, middle_y)
 
+DIRECT_LANE_WEIGHT = 0.75   # share of the direct lane ball -> striker (rest: middle of all lanes)
+HEADING_WEIGHT = 0.5        # share of the passer heading while the passer holds the ball
+
+def target_while_waiting(ball, passer, striker):
+    """Wait mostly on the direct lane ball -> striker, pulled a bit towards the middle of all lanes.
+
+    While the passer holds the ball and turns slowly, its heading shows where the pass will go,
+    so we also pull the target towards the point where the heading ray crosses our line.
+    """
+    direct_lane_target = target_on_ball_striker_line(ball, striker)
+    middle_target = target_in_middle_of_passing_lanes(ball, striker)
+    if direct_lane_target is None:
+        return middle_target
+    if middle_target is None:
+        middle_target = direct_lane_target
+    wait_y = DIRECT_LANE_WEIGHT * direct_lane_target[1] + (1.0 - DIRECT_LANE_WEIGHT) * middle_target[1]
+
+    if passer is not None and passer.heading_rad is not None and passer_ready_to_kick(passer, ball):
+        heading_crossing_y = ray_crossing_y(passer.x_m, passer.y_m,
+                                            math.cos(passer.heading_rad), math.sin(passer.heading_rad),
+                                            BLOCKING_LINE_X)
+        passer_turns_slowly = abs(passer.angular_velocity_rad_s or 0.0) < 1.0
+        if heading_crossing_y is not None and passer_turns_slowly:
+            wait_y = HEADING_WEIGHT * heading_crossing_y + (1.0 - HEADING_WEIGHT) * wait_y
+    return clamp_to_interceptor_zone(BLOCKING_LINE_X, wait_y)
+
 def target_on_ball_trajectory(ball, robot):
     """Ball is rolling: find the point on its path that the robot reaches before the ball.
 
@@ -186,6 +215,38 @@ def velocity_towards(robot, target_x, target_y):
     speed = min(POSITION_GAIN * distance_to_target, MAX_SPEED)
     return speed * error_x / distance_to_target, speed * error_y / distance_to_target
 
+AREA_BRAKE_MARGIN = 0.06          # m, the robot centre may get this close to the zone border
+AREA_BRAKE_DECELERATION = 2.5     # m/s^2, braking we can rely on (the simulated robot reaches about 3)
+
+def limit_axis_velocity(position, measured_velocity, commanded_velocity, low, high):
+    """Cap the velocity on one axis so that the robot can always stop before low / high."""
+    room_to_high = high - position
+    room_to_low = position - low
+    if room_to_high <= 0.0:
+        return min(commanded_velocity, -0.5)      # already past the soft border: push back inside
+    if room_to_low <= 0.0:
+        return max(commanded_velocity, 0.5)
+    # braking distance v^2 / (2a) must fit into the remaining room
+    max_speed_to_high = math.sqrt(2.0 * AREA_BRAKE_DECELERATION * room_to_high)
+    max_speed_to_low = math.sqrt(2.0 * AREA_BRAKE_DECELERATION * room_to_low)
+    commanded_velocity = min(max(commanded_velocity, -max_speed_to_low), max_speed_to_high)
+    # the robot already moves faster than it can brake (e.g. it slides sideways while turning): brake hard
+    if measured_velocity is not None and measured_velocity > max_speed_to_high:
+        commanded_velocity = -MAX_SPEED
+    if measured_velocity is not None and measured_velocity < -max_speed_to_low:
+        commanded_velocity = MAX_SPEED
+    return commanded_velocity
+
+def keep_inside_zone(robot, velocity_x, velocity_y):
+    """Applied to every move command: the robot can always brake before it leaves its zone."""
+    velocity_x = limit_axis_velocity(robot.x_m, robot.vx_mps, velocity_x,
+                                     INTERCEPTOR_ZONE_MIN_X + AREA_BRAKE_MARGIN,
+                                     INTERCEPTOR_ZONE_MAX_X - AREA_BRAKE_MARGIN)
+    velocity_y = limit_axis_velocity(robot.y_m, robot.vy_mps, velocity_y,
+                                     -FIELD_HALF_WIDTH + AREA_BRAKE_MARGIN,
+                                     FIELD_HALF_WIDTH - AREA_BRAKE_MARGIN)
+    return velocity_x, velocity_y
+
 # turning the robot
 def rad_towards(robot, ball):
     """ helping function to calculate the heading direction for the interceptor """
@@ -229,10 +290,14 @@ class InterceptorStrategy:
 
         ball_speed = math.hypot(ball.vx_mps, ball.vy_mps)
         self.update_ball_moving_frames(ball)
-        ball_inside_zone = INTERCEPTOR_ZONE_MIN_X < ball.x_m < INTERCEPTOR_ZONE_MAX_X
-        if ball_speed < SLOW_BALL_MAX_SPEED and ball_inside_zone: # drive towards ball when slowed down
-            ball_x, ball_y = clamp_to_interceptor_zone(ball.x_m, ball.y_m)
+        # The interception rule only checks the distance robot centre <-> ball centre (< 0.15 m),
+        # so a slow ball lying just behind our zone line can still be won from inside the zone.
+        ball_reachable = INTERCEPTOR_ZONE_MIN_X - LINE_REACH < ball.x_m < INTERCEPTOR_ZONE_MAX_X + LINE_REACH
+        if ball_speed < SLOW_BALL_MAX_SPEED and ball_reachable: # drive towards ball when slowed down
+            ball_x = float(np.clip(ball.x_m, INTERCEPTOR_ZONE_MIN_X + LINE_MARGIN, INTERCEPTOR_ZONE_MAX_X - LINE_MARGIN))
+            ball_y = float(np.clip(ball.y_m, -FIELD_HALF_WIDTH + LINE_MARGIN, FIELD_HALF_WIDTH - LINE_MARGIN))
             vx, vy = velocity_towards(robot, ball_x, ball_y)
+            vx, vy = keep_inside_zone(robot, vx, vy)
             angular_velocity = rad_towards(robot, ball)
             return {robot_id: RobotIntent(
                 vx_mps = vx,
@@ -250,6 +315,7 @@ class InterceptorStrategy:
             target = clamp_to_interceptor_zone(robot.x_m, ball.y_m)
 
         velocity_x, velocity_y = velocity_towards(robot, *target)
+        velocity_x, velocity_y = keep_inside_zone(robot, velocity_x, velocity_y)
         angular_velocity = rad_towards(robot, ball)
         return {robot_id: RobotIntent(vx_mps=velocity_x, vy_mps=velocity_y, angular_velocity_rad_s=angular_velocity, dribbler=True)}
 
@@ -269,18 +335,9 @@ class InterceptorStrategy:
             target = target_on_ball_trajectory(ball, robot)
             if target is not None:
                 return target
-
-        # Phase 1a: the ball is still at the passer -> anticipate the kick from its heading
-        if USE_PASSER_HEADING and passer is not None:
-            target = target_on_passer_heading(passer, ball)
-            if target is not None:
-                return target
         
-        # Phase 1b: kick direction not known yet -> wait in a good spot
         if striker is not None:
-            if WAIT_IN_MIDDLE_OF_PASSING_LANES:
-                return target_in_middle_of_passing_lanes(ball, striker)
-            return target_on_ball_striker_line(ball, striker)
+            return target_while_waiting(ball, passer, striker)
 
         return None
 
@@ -501,9 +558,9 @@ def _shot_intercept_target(
         half_goal_w,
     )
 
-
-class GoalkeeperStrategy:
-    """Dynamic cone-bisector, striker-reading, backpedaling, and zone-safe goalkeeper."""
+""" 
+class GoalkeeperStrategy: 
+    #Dynamic cone-bisector, striker-reading, backpedaling, and zone-safe goalkeeper.
 
     def reset(self, seed=None) -> None:
         pass
@@ -703,3 +760,4 @@ class GoalkeeperStrategy:
                 dribbler=False,
             )
         }
+        """

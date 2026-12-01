@@ -33,6 +33,7 @@ MIN_ALIGNED_STEPS = 6 # must be at least 6 to avoid shooting while still turning
 MIN_HOLD_STEPS_AIMED = 35 #onces aimed and after holding the ball for this many steps, shoot even if not aligned with striker
 MIN_HOLD_STEPS_FORCED = 50 #doesnt wait for alignment, just shoots after this many steps of holding the ball
 
+BALL_REACH_BEHIND_LINE = 0.12     # m, a ball this far outside the area can still be taken from inside
 MAX_STRIKER_SPEED = 5.0
 MAX_STRIKER_TURN = 7.5
 GOAL_X = 4.5
@@ -41,6 +42,10 @@ STRIKER_KICK_SPEED = 5.0
 STRIKER_AIM_TOL = 0.10
 STRIKER_AIM_STEPS = 4
 goal_x = 4.5
+
+# Shared pass plan: the passer writes its target point, the striker reads it and waits there.
+# Passer and striker are created from this same module, so both see this one dict.
+PASS_PLAN = {"target": None}
 
 @dataclass
 class ExecState:
@@ -111,6 +116,38 @@ def guard_area(
 
     return vx, vy
 
+AREA_BRAKE_MARGIN = 0.06          # m, the robot centre may get this close to its area border
+AREA_BRAKE_DECELERATION = 2.5     # m/s^2, braking we can rely on (the simulated robot reaches about 3)
+ROBOT_MAX_SPEED = 2.0             # m/s, MotionLimits cap
+
+def limit_axis_velocity(position, measured_velocity, commanded_velocity, low, high):
+    """Cap the velocity on one axis so that the robot can always stop before low / high."""
+    room_to_high = high - position
+    room_to_low = position - low
+    if room_to_high <= 0.0:
+        return min(commanded_velocity, -0.5)      # already past the soft border: push back inside
+    if room_to_low <= 0.0:
+        return max(commanded_velocity, 0.5)
+    # braking distance v^2 / (2a) must fit into the remaining room
+    max_speed_to_high = math.sqrt(2.0 * AREA_BRAKE_DECELERATION * room_to_high)
+    max_speed_to_low = math.sqrt(2.0 * AREA_BRAKE_DECELERATION * room_to_low)
+    commanded_velocity = min(max(commanded_velocity, -max_speed_to_low), max_speed_to_high)
+    # the robot already moves faster than it can brake (e.g. it slides sideways while turning): brake hard
+    if measured_velocity is not None and measured_velocity > max_speed_to_high:
+        commanded_velocity = -ROBOT_MAX_SPEED
+    if measured_velocity is not None and measured_velocity < -max_speed_to_low:
+        commanded_velocity = ROBOT_MAX_SPEED
+    return commanded_velocity
+
+
+def brake_inside_area(robot, velocity_x, velocity_y, area):
+    """Applied to move commands: the robot can always brake before it leaves its area."""
+    x_min, x_max, y_min, y_max = area
+    velocity_x = limit_axis_velocity(robot.x_m, robot.vx_mps, velocity_x,
+                                     x_min + AREA_BRAKE_MARGIN, x_max - AREA_BRAKE_MARGIN)
+    velocity_y = limit_axis_velocity(robot.y_m, robot.vy_mps, velocity_y,
+                                     y_min + AREA_BRAKE_MARGIN, y_max - AREA_BRAKE_MARGIN)
+    return velocity_x, velocity_y
 
 class PasserStrategy:
     """Aims opposite the interceptor relative to striker, repositions, scales pass speed, and kicks."""
@@ -235,6 +272,7 @@ class PasserStrategy:
             if interceptor is not None
             else 3.0
         )
+        PASS_PLAN["target"] = (tx, ty)   # tell the striker where the pass will go
         return tx, ty, clearance >= 0.50
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
@@ -271,15 +309,17 @@ class PasserStrategy:
         # --- 1. APPROACH ---
         if self.state.phase == "APPROACH":
             px0, px1, py0, py1 = self.passer_area
-            in_area = (px0 <= ball.x_m <= px1) and (py0 <= ball.y_m <= py1)
-            gx = clamp(ball.x_m, px0, px1) if in_area else 0.5 * (px0 + px1)
-            gy = clamp(ball.y_m, py0, py1)
+            reach = BALL_REACH_BEHIND_LINE
+            ball_reachable = (px0 - reach <= ball.x_m <= px1 + reach) and (py0 - reach <= ball.y_m <= py1 + reach)
+            edge = AREA_BRAKE_MARGIN + 0.01   # stay just inside the area, the dribbler reaches over the line
+            gx = clamp(ball.x_m, px0 + edge, px1 - edge) if ball_reachable else 0.5 * (px0 + px1)
+            gy = clamp(ball.y_m, py0 + edge, py1 - edge)
 
             dx, dy = gx - passer.x_m, gy - passer.y_m
             dist = math.hypot(dx, dy)
             spd = 0.0 if dist < 0.05 else clamp(3.8 * dist, 0.35, MAX_MOVE_SPEED)
             vx, vy = (spd * dx / dist, spd * dy / dist) if dist >= 0.05 else (0.0, 0.0)
-            vx, vy = guard_area(passer.x_m, passer.y_m, vx, vy, self.passer_area)
+            vx, vy = brake_inside_area(passer, vx, vy, self.passer_area)
 
             turn = clamp(
                 4.5
@@ -424,7 +464,7 @@ class StrikerStrategy:
             spd = clamp(gain * dist, 0.35, cap)
             vx, vy = spd * (dx / dist), spd * (dy / dist)
 
-        vx, vy = guard_area(r.x_m, r.y_m, vx, vy, self.striker_area)
+        vx, vy = brake_inside_area(r, vx, vy, self.striker_area)
 
         target_angle = math.atan2(face_y - r.y_m, face_x - r.x_m)
         angle_err = wrap_angle(target_angle - r.heading_rad)
@@ -448,11 +488,16 @@ class StrikerStrategy:
 
         x0, x1, y0, y1 = self.striker_area
         ball_speed = math.hypot(b.vx_mps, b.vy_mps)
-        ball_in_striker_area = (x0 <= b.x_m <= x1) and (y0 <= b.y_m <= y1)
+        reach = BALL_REACH_BEHIND_LINE
+        ball_in_striker_area = (x0 - reach <= b.x_m <= x1 + reach) and (y0 - reach <= b.y_m <= y1 + reach)
         has_ball = bool(striker.infrared)
         pass_shot_incoming = (ball_speed > 0.70) and (b.vx_mps > 0.35) and (b.x_m >= -1.6)
         if pass_shot_incoming or has_ball:
             self.pass_attempted = True
+        elif PASS_PLAN["target"] is not None and b.x_m < PASSER_AREA_RIGHT and ball_speed < 1.0:
+            # The evaluation does not call reset() after a ball respawn, so pass_attempted stayed True
+            # forever. Slow ball back at the passer = the next pass is being prepared.
+            self.pass_attempted = False
 
         if striker.infrared:
             self.phase = "CARRY"
@@ -481,6 +526,8 @@ class StrikerStrategy:
                 gy = (y0 + 1.5) if interceptor.y_m >= 0.0 else (y1 - 1.5) #go to the opposite side of the interceptor
             else:
                 gy = 0.0
+            if PASS_PLAN["target"] is not None:
+                gx, gy = PASS_PLAN["target"]   # wait exactly where the passer will play the ball
             return {sid: self._move_to_point(striker, gx, gy, b.x_m, b.y_m)}
         
         if self.phase == "APPROACH":
@@ -492,9 +539,11 @@ class StrikerStrategy:
             angle_error = math.atan2(math.sin(angle_error), math.cos(angle_error))  # choosing the smallest error
             speed_approach = min(2.0, max(0.3, 4.0 * distance))
 
+            approach_velocity_x, approach_velocity_y = brake_inside_area(
+                striker, speed_approach * dx / distance, speed_approach * dy / distance, self.striker_area)
             intent = RobotIntent(
-            vx_mps = speed_approach * dx / distance,
-            vy_mps = speed_approach * dy / distance,
+            vx_mps = approach_velocity_x,
+            vy_mps = approach_velocity_y,
             angular_velocity_rad_s = max(-3, min(3, 4 * angle_error)),
             dribbler = distance < 0.3)
 
@@ -525,9 +574,14 @@ class StrikerStrategy:
             angle_to_goal = target_angle_goal - striker.heading_rad
             angle_to_goal = math.atan2(math.sin(angle_to_goal), math.cos(angle_to_goal)) # choosing the smallest error
 
+            carry_velocity_x, carry_velocity_y = brake_inside_area(
+                striker,
+                speed_reposition * dx_reposition / self.distance_reposition,
+                speed_reposition * dy_reposition / self.distance_reposition,
+                self.striker_area)
             intent = RobotIntent(
-                vx_mps = speed_reposition * dx_reposition / self.distance_reposition,
-                vy_mps = speed_reposition * dy_reposition / self.distance_reposition,
+                vx_mps = carry_velocity_x,
+                vy_mps = carry_velocity_y,
                 angular_velocity_rad_s = max(-3, min(3, 8 * angle_to_goal)),
                 dribbler = True
                 )
@@ -575,6 +629,3 @@ class StrikerStrategy:
                 dribbler=False,
             )
             return {sid: intent}
-
-
-    

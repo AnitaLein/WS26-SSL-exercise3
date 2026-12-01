@@ -1,0 +1,7 @@
+with 600s:
+before OPUS fixing and not improved goalie:
+Goals: 25; blue team fouls: 0; yellow team fouls: 0; blue out of area: 9; yellow out of area: 15; interceptions: 24; own goals: 0; out of bounds: 10; stationary: 5
+
+with 600s:
+with OPUS fixing and not improved goalie:
+Goals: 15; blue team fouls: 0; yellow team fouls: 0; blue out of area: 2; yellow out of area: 0; interceptions: 73; own goals: 0; out of bounds: 48; stationary: 3
