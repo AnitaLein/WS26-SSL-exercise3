@@ -33,9 +33,12 @@ MIN_DIRECTION_X = 0.1             # x-part of a unit direction; below this the p
 # --- Interception point search ---
 TRAJECTORY_SAMPLE_DISTANCE = 0.05 # m between two sampled points on the ball path
 ROBOT_REACTION_TIME = 0.2         # s, extra time the robot needs to accelerate and settle
-PASSER_HAS_BALL_DISTANCE = 0.3    # m, if the ball is closer than this to the passer, the passer can kick
 USE_PASSER_HEADING = False
 SLOW_BALL_MAX_SPEED = 1.5
+USE_PASSER_HEADING = False                 # read the kick direction from the passer's heading
+WAIT_IN_MIDDLE_OF_PASSING_LANES = True     # False = old behaviour: wait on the ball-striker line
+KICK_READY_MAX_DISTANCE = 0.15            # m, ball centre this close to the passer centre = at the kicker
+KICK_READY_MAX_ANGLE = math.radians(20)   # ball must lie within this angle in front of the passer
 
 # little helpers:
 def clamp_to_interceptor_zone(target_x, target_y):
@@ -67,14 +70,23 @@ def ray_crossing_y(origin_x, origin_y, direction_x, direction_y, line_x):
         return None   # the line is behind the origin
     return origin_y + distance_along_ray * unit_direction_y
 
-# the three phases:
+def passer_ready_to_kick(passer, ball):
+    """True if the ball sits at the passer's kicker, so its heading shows the kick direction."""
+    if passer.infrared is not None:
+        return passer.infrared
+    # fallback without the sensor: ball close to the passer and in front of it
+    distance_passer_to_ball = math.hypot(ball.x_m - passer.x_m, ball.y_m - passer.y_m)
+    angle_passer_to_ball = math.atan2(ball.y_m - passer.y_m, ball.x_m - passer.x_m)
+    heading_error = (angle_passer_to_ball - passer.heading_rad + math.pi) % (2 * math.pi) - math.pi
+    return distance_passer_to_ball < KICK_READY_MAX_DISTANCE and abs(heading_error) < KICK_READY_MAX_ANGLE
+
+# the different phases:
 def target_on_passer_heading(passer, ball):
     """Ball still at the passer: block the line the passer is facing, i.e. where it would kick."""
     if passer.heading_rad is None:
         return None
-    distance_passer_to_ball = math.hypot(ball.x_m - passer.x_m, ball.y_m - passer.y_m)
-    if distance_passer_to_ball > PASSER_HAS_BALL_DISTANCE:
-        return None   # the passer cannot kick right now, so its heading tells us nothing
+    if not passer_ready_to_kick(passer, ball):
+        return None   # the ball is not at the kicker, so the heading does not show the kick direction
 
     crossing_y = ray_crossing_y(passer.x_m, passer.y_m,
                                 math.cos(passer.heading_rad), math.sin(passer.heading_rad),
@@ -91,6 +103,24 @@ def target_on_ball_striker_line(ball, striker):
     if crossing_y is None:
         return None
     return clamp_to_interceptor_zone(BLOCKING_LINE_X, crossing_y)
+
+def target_in_middle_of_passing_lanes(ball, striker):
+    """Wait halfway between the two most extreme passing lanes.
+
+    The passer can play to any y on the striker's x-line. The top and bottom lanes
+    cross our blocking line at two points, and we wait in the middle between them.
+    """
+    extreme_receiving_y = FIELD_HALF_WIDTH - ZONE_SAFETY_MARGIN
+    crossing_of_top_lane = ray_crossing_y(ball.x_m, ball.y_m,
+                                          striker.x_m - ball.x_m, extreme_receiving_y - ball.y_m,
+                                          BLOCKING_LINE_X)
+    crossing_of_bottom_lane = ray_crossing_y(ball.x_m, ball.y_m,
+                                             striker.x_m - ball.x_m, -extreme_receiving_y - ball.y_m,
+                                             BLOCKING_LINE_X)
+    if crossing_of_top_lane is None or crossing_of_bottom_lane is None:
+        return target_on_ball_striker_line(ball, striker)   # fallback: old behaviour
+    middle_y = 0.5 * (crossing_of_top_lane + crossing_of_bottom_lane)
+    return clamp_to_interceptor_zone(BLOCKING_LINE_X, middle_y)
 
 def target_on_ball_trajectory(ball, robot):
     """Ball is rolling: find the point on its path that the robot reaches before the ball.
@@ -255,9 +285,11 @@ class InterceptorStrategy:
             target = target_on_passer_heading(passer, ball)
             if target is not None:
                 return target
-
-        # Phase 1b: block the line from the ball to the striker
+        
+        # Phase 1b: kick direction not known yet -> wait in a good spot
         if striker is not None:
+            if WAIT_IN_MIDDLE_OF_PASSING_LANES:
+                return target_in_middle_of_passing_lanes(ball, striker)
             return target_on_ball_striker_line(ball, striker)
 
         return None
