@@ -3,12 +3,13 @@
 from typing import Mapping
 
 from ssl_strategy_api import RobotIntent, TeamConfig, WorldState
+from ssl_strategy_api.strategies.goalkeeper import GoalkeeperStrategy
 
 import math
 import numpy as np
 
 # Put your team name here. It is shown at the top of the evaluation window.
-TEAM_NAME = "Yellow Team"
+TEAM_NAME = "Gradient Defenders"
 
 # --- Interceptor zone and field (centre coordinates, metres) ---
 INTERCEPTOR_ZONE_MIN_X = -1.5
@@ -34,8 +35,9 @@ TRAJECTORY_SAMPLE_DISTANCE = 0.05 # m between two sampled points on the ball pat
 ROBOT_REACTION_TIME = 0.2         # s, extra time the robot needs to accelerate and settle
 PASSER_HAS_BALL_DISTANCE = 0.3    # m, if the ball is closer than this to the passer, the passer can kick
 USE_PASSER_HEADING = False
+SLOW_BALL_MAX_SPEED = 1.5
 
-# two little helpers:
+# little helpers:
 def clamp_to_interceptor_zone(target_x, target_y):
     """Keep a target point inside the interceptor zone, with a safety margin to the border."""
     clamped_x = float(np.clip(target_x,
@@ -154,17 +156,35 @@ def velocity_towards(robot, target_x, target_y):
     speed = min(POSITION_GAIN * distance_to_target, MAX_SPEED)
     return speed * error_x / distance_to_target, speed * error_y / distance_to_target
 
-class GoalkeeperStrategy:
-    """Control yellow robot 0 and defend the goal."""
+# turning the robot
+def rad_towards(robot, ball):
+    """ helping function to calculate the heading direction for the interceptor """
+    TOLERANCE = math.radians(3)
+    K_P = 4.0 # parameter to set how much an error angle should be corrected
+    MAX_W = 3.0 
+    dx = ball.x_m - robot.x_m
+    dy = ball.y_m - robot.y_m
+    target_angle = math.atan2(dy, dx)
+    err = target_angle - robot.heading_rad
+    err_wrapped_to_pi = (err + math.pi) % (2 * math.pi) - math.pi
+
+    if abs(err_wrapped_to_pi) < TOLERANCE: 
+        return 0.0
+    else:
+        return max(-MAX_W, min(MAX_W, K_P * err_wrapped_to_pi))
+
+
+""" class GoalkeeperStrategy:
+    #Control yellow robot 0 and defend the goal.
 
     def reset(self, seed=None) -> None:
         pass
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
-        return {robot_id: RobotIntent() for robot_id in config.controlled_robot_ids}
+        return {robot_id: RobotIntent() for robot_id in config.controlled_robot_ids} """
 
 
-class InterceptorStrategy(GoalkeeperStrategy):
+class InterceptorStrategy:
     """Control yellow robot 1 and intercept the pass."""
 
     def __init__(self):
@@ -187,17 +207,31 @@ class InterceptorStrategy(GoalkeeperStrategy):
         if ball is None or ball.vx_mps is None:
             return {robot_id: RobotIntent()}   # no ball information: stand still
 
+        ball_speed = math.hypot(ball.vx_mps, ball.vy_mps)
+        self.update_ball_moving_frames(ball)
+        ball_inside_zone = INTERCEPTOR_ZONE_MIN_X < ball.x_m < INTERCEPTOR_ZONE_MAX_X
+        if ball_speed < SLOW_BALL_MAX_SPEED and ball_inside_zone: # drive towards ball when slowed down
+            ball_x, ball_y = clamp_to_interceptor_zone(ball.x_m, ball.y_m)
+            vx, vy = velocity_towards(robot, ball_x, ball_y)
+            angular_velocity = rad_towards(robot, ball)
+            return {robot_id: RobotIntent(
+                vx_mps = vx,
+                vy_mps = vy,
+                angular_velocity_rad_s=angular_velocity,
+                dribbler = True
+            )}
+
         passer = state.robots_blue.get(0)
         striker = state.robots_blue.get(1)
 
-        self.update_ball_moving_frames(ball)
         target = self.choose_target(ball, robot, passer, striker)
         if target is None:
             # fallback, e.g. the ball has already passed us: follow the ball's y inside the zone
             target = clamp_to_interceptor_zone(robot.x_m, ball.y_m)
 
         velocity_x, velocity_y = velocity_towards(robot, *target)
-        return {robot_id: RobotIntent(vx_mps=velocity_x, vy_mps=velocity_y)}
+        angular_velocity = rad_towards(robot, ball)
+        return {robot_id: RobotIntent(vx_mps=velocity_x, vy_mps=velocity_y, angular_velocity_rad_s=angular_velocity, dribbler=True)}
 
     def update_ball_moving_frames(self, ball):
         """Count consecutive frames in which the ball rolls towards the striker side."""
