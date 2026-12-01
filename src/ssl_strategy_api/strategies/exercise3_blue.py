@@ -7,8 +7,7 @@ from ssl_strategy_api.strategies.passing_features import (
     PASSER_AREA_LEFT,
     PASSER_AREA_RIGHT,
     STRIKER_AREA_LEFT,
-    STRIKER_AREA_RIGHT,
-    find_interceptor,
+    STRIKER_AREA_RIGHT
 )
 
 TEAM_NAME = "Gradient Defenders"
@@ -190,7 +189,7 @@ class PasserStrategy:
         min_ty = sy0 + TARGET_Y_MARGIN
         max_ty = sy1 - TARGET_Y_MARGIN
 
-        opp = find_interceptor(state)
+        opp = state.robots_yellow.get(1)
         striker = state.robots_blue.get(1)
         ball = state.ball
 
@@ -407,7 +406,7 @@ class StrikerStrategy:
                 gy = clamp(b.y_m + b.vy_mps * lead, y0 + 0.18, y1 - 0.18)
         # 4. Pre-position on open side away from interceptor while waiting for pass
         else:
-            opp = find_interceptor(state)
+            opp = state.robots_yellow.get(1)
             gx = clamp(x0 + 0.80, x0 + 0.45, x1 - 0.45)
             if opp is not None:
                 gy = (y0 + 0.95) if opp.y_m >= 0.0 else (y1 - 0.95)

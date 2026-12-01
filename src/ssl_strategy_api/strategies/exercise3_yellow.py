@@ -35,7 +35,7 @@ TRAJECTORY_SAMPLE_DISTANCE = 0.05 # m between two sampled points on the ball pat
 ROBOT_REACTION_TIME = 0.2         # s, extra time the robot needs to accelerate and settle
 USE_PASSER_HEADING = False
 SLOW_BALL_MAX_SPEED = 1.5
-USE_PASSER_HEADING = False                 # read the kick direction from the passer's heading
+USE_PASSER_HEADING = True                 # read the kick direction from the passer's heading
 WAIT_IN_MIDDLE_OF_PASSING_LANES = True     # False = old behaviour: wait on the ball-striker line
 KICK_READY_MAX_DISTANCE = 0.15            # m, ball centre this close to the passer centre = at the kicker
 KICK_READY_MAX_ANGLE = math.radians(20)   # ball must lie within this angle in front of the passer
