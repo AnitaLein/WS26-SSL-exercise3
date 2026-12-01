@@ -316,7 +316,7 @@ class PasserStrategy:
             ball_reachable = (px0 - reach <= ball.x_m <= px1 + reach) and (py0 - reach <= ball.y_m <= py1 + reach)
             edge = AREA_BRAKE_MARGIN + 0.01   # stay just inside the area, the dribbler reaches over the line
             gx = clamp(ball.x_m, px0 + edge, px1 - edge) if ball_reachable else -2.0
-            gy = clamp(ball.y_m, py0 + edge, py1 - edge) if in_area else 0.0  # 0.0 (center y)
+            gy = clamp(ball.y_m, py0 + edge, py1 - edge) if ball_reachable else 0.0  # 0.0 (center y)
 
             dx, dy = gx - passer.x_m, gy - passer.y_m
             dist = math.hypot(dx, dy)
