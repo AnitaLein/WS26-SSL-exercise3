@@ -34,6 +34,7 @@ MIN_HOLD_STEPS_AIMED = 35 #onces aimed and after holding the ball for this many 
 MIN_HOLD_STEPS_FORCED = 50 #doesnt wait for alignment, just shoots after this many steps of holding the ball
 
 BALL_REACH_BEHIND_LINE = 0.12     # m, a ball this far outside the area can still be taken from inside
+AIM_POST_Y = 0.42                 # m, aim this far from the goal centre (goal half width is 0.5)
 MAX_STRIKER_SPEED = 5.0
 MAX_STRIKER_TURN = 7.5
 GOAL_X = 4.5
@@ -596,6 +597,10 @@ class StrikerStrategy:
             return {sid: intent}
     
         if self.phase == "TURNING":
+            goalie = state.robots_yellow.get(0)
+            if goalie is not None:
+                # aim at the post the goalkeeper is further away from, decided anew every step
+                self.aim_y = -AIM_POST_Y if goalie.y_m > striker.y_m * 0.3 else AIM_POST_Y
             dx_goal = 4.5 - striker.x_m
             dy_goal = self.aim_y - striker.y_m
             target_angle_goal = math.atan2(dy_goal, dx_goal)
@@ -604,7 +609,8 @@ class StrikerStrategy:
             speed = math.hypot(striker.vx_mps or 0.0, striker.vy_mps or 0.0)
             turning = abs(striker.angular_velocity_rad_s or 0.0)
             aligned = abs(angle_to_goal) < 0.075
-            calm = speed < 0.075 and turning < 0.15
+            #calm = speed < 0.075 and turning < 0.15
+            calm = speed < 0.4 and turning < 1.0     # shoot as soon as aligned, the goalie reads a long wait
 
             intent = RobotIntent(
                 angular_velocity_rad_s = max(-3, min(3, 8 * angle_to_goal)),

@@ -558,9 +558,9 @@ def _shot_intercept_target(
         half_goal_w,
     )
 
-""" 
+
 class GoalkeeperStrategy: 
-    #Dynamic cone-bisector, striker-reading, backpedaling, and zone-safe goalkeeper.
+    """ Dynamic cone-bisector, striker-reading, backpedaling, and zone-safe goalkeeper. """
 
     def reset(self, seed=None) -> None:
         pass
@@ -760,4 +760,3 @@ class GoalkeeperStrategy:
                 dribbler=False,
             )
         }
-        """
