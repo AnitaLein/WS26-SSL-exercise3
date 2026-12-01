@@ -43,6 +43,33 @@ STRIKER_AIM_TOL = 0.10
 STRIKER_AIM_STEPS = 4
 goal_x = 4.5
 
+CANDIDATE_TARGETS: list[tuple[float, float]] = [
+    # Front-mid pocket (x = 2.1)
+    (2.1, -1.6),
+    (2.1, -1.25),
+    (2.1, -0.9),
+    (2.1, -0.55),
+    (2.1, -0.25),
+    (2.1, 0.0),
+    (2.1, 0.25),
+    (2.1, 0.55),
+    (2.1, 0.9),
+    (2.1, 1.25),
+    (2.1, 1.6),
+    # Mid-deep pocket (x = 2.65)
+    (2.65, -1.6),
+    (2.65, -1.25),
+    (2.65, -0.9),
+    (2.65, -0.55),
+    (2.65, -0.25),
+    (2.65, 0.0),
+    (2.65, 0.25),
+    (2.65, 0.55),
+    (2.65, 0.9),
+    (2.65, 1.25),
+    (2.65, 1.6),
+]
+
 # Shared pass plan: the passer writes its target point, the striker reads it and waits there.
 # Passer and striker are created from this same module, so both see this one dict.
 PASS_PLAN = {"target": None}
@@ -238,42 +265,112 @@ class PasserStrategy:
         return (sy0 + y_margin) <= y_at_entry <= (sy1 - y_margin) and (
             sy0 + y_margin * 0.75
         ) <= y_at_back <= (sy1 - y_margin * 0.75)
-
-    def _pick_target(self, state: WorldState) -> tuple[float, float, bool]:
-        """Pick a target in striker_area on the opposite y-side of the interceptor relative to striker."""
+    def _score_target(
+        self,
+        state: WorldState,
+        passer,
+        tx: float,
+        ty: float,
+        kick_spd: float,
+        prev_target: tuple[float, float] | None,
+    ) -> float:
         sx0, sx1, sy0, sy1 = self.striker_area
-        tx = clamp(sx0 + 0.85, sx0 + 0.50, sx1 - 0.45)
-        min_ty = sy0 + TARGET_Y_MARGIN
-        max_ty = sy1 - TARGET_Y_MARGIN
-
         striker = state.robots_blue.get(STRIKER_ID)
-        ball = state.ball
         interceptor = state.robots_yellow.get(1)
 
-        if interceptor is not None and striker is not None:
-            # Interceptor below striker -> shoot above (+y); interceptor above -> shoot below (-y)
-            ty = max_ty if interceptor.y_m < striker.y_m else min_ty
-        elif interceptor is not None:
-            ty = min_ty if interceptor.y_m >= 0.0 else max_ty
+        dist_pass = math.hypot(tx - passer.x_m, ty - passer.y_m)
+        t_ball = dist_pass / max(kick_spd, 0.5)
+
+        # 1. Lane clearance: tightest distance from Yellow 1 (now or predicted at t_ball) to pass segment
+        d_lane = 3.0
+        if interceptor is not None:
+            ix, iy = interceptor.x_m, interceptor.y_m
+            ivx = getattr(interceptor, "vx_mps", 0.0) or 0.0
+            ivy = getattr(interceptor, "vy_mps", 0.0) or 0.0
+            ix_pred = clamp(ix + ivx * t_ball, INTERCEPTOR_MIN_X + 0.25, INTERCEPTOR_MAX_X - 0.25)
+            iy_pred = clamp(iy + ivy * t_ball, -FIELD_HALF_WIDTH + 0.25, FIELD_HALF_WIDTH - 0.25)
+
+            d_now = seg_dist(ix, iy, passer.x_m, passer.y_m, tx, ty)
+            d_pred = seg_dist(ix_pred, iy_pred, passer.x_m, passer.y_m, tx, ty)
+            d_lane = min(d_now, d_pred)
+
+        s_lane = clamp((d_lane - 0.35) / (1.25 - 0.35), 0.0, 1.0)
+
+        # 2. Striker reachability: can the striker reach (tx, ty) before or around t_ball?
+        if striker is not None:
+            svx = getattr(striker, "vx_mps", 0.0) or 0.0
+            svy = getattr(striker, "vy_mps", 0.0) or 0.0
+            sx_pred = clamp(striker.x_m + 0.5 * svx * t_ball, sx0 + 0.30, sx1 - 0.25)
+            sy_pred = clamp(striker.y_m + 0.5 * svy * t_ball, sy0 + 0.35, sy1 - 0.35)
+
+            striker_dist = math.hypot(tx - sx_pred, ty - sy_pred)
+            t_striker = striker_dist / max(MAX_STRIKER_SPEED * 0.6, 0.5)
+            dt_slack = t_striker - t_ball
+            s_reach = 1.0 if dt_slack <= 0.0 else clamp(1.0 - dt_slack / 0.65, 0.0, 1.0)
         else:
-            ty = striker.y_m if striker is not None else 0.0
+            s_reach = 0.5
 
-        ty = clamp(ty, min_ty, max_ty)
+        # 3. Pass angle comfort relative to MAX_PASS_ANGLE
+        pass_angle = abs(math.atan2(ty - passer.y_m, max(0.1, tx - passer.x_m)))
+        if pass_angle <= MAX_PASS_ANGLE:
+            s_angle = 1.0 - 0.35 * (pass_angle / MAX_PASS_ANGLE)
+        else:
+            s_angle = max(0.0, 0.35 - 1.2 * (pass_angle - MAX_PASS_ANGLE))
 
-        start_x = (
-            ball.x_m
-            if ball is not None
-            else 0.5 * (self.passer_area[0] + self.passer_area[1])
+        # 4. Target position quality: slightly favor center/mid lanes over extreme edges
+        mid_y = 0.5 * (sy0 + sy1)
+        half_span = max(0.5, 0.5 * (sy1 - sy0) - TARGET_Y_MARGIN)
+        s_pos = clamp(1.0 - 0.35 * (abs(ty - mid_y) / half_span), 0.25, 1.0)
+
+        # 5. Stickiness bonus to prevent rapid switching between nearby points
+        s_sticky = (
+            0.04
+            if (prev_target is not None and math.hypot(tx - prev_target[0], ty - prev_target[1]) <= 0.40)
+            else 0.0
         )
-        start_y = ball.y_m if ball is not None else ty
-        #check how close the interceptor is to the line from passer to target
+
+        return (
+            0.50 * s_lane
+            + 0.25 * s_reach
+            + 0.15 * s_angle
+            + 0.10 * s_pos
+            + s_sticky
+        )
+
+    def _pick_target(self, state: WorldState, passer) -> tuple[float, float, bool]:
+        interceptor = state.robots_yellow.get(1)
+        prev_target = PASS_PLAN["target"]
+        kick_spd = self.max_pass_speed
+
+        best_score = -math.inf
+        best_target = (2.1, 0.0)
+        prev_score = -math.inf
+
+        for tx, ty in CANDIDATE_TARGETS:
+            score = self._score_target(state, passer, tx, ty, kick_spd, prev_target)
+            if prev_target is not None and math.hypot(tx - prev_target[0], ty - prev_target[1]) < 1e-6:
+                prev_score = score
+            if score > best_score:
+                best_score = score
+                best_target = (tx, ty)
+
+        if (
+            prev_target is not None
+            and prev_score > -math.inf
+            and best_target != prev_target
+            and (best_score - prev_score) < 0.08
+        ):
+            tx, ty = prev_target
+        else:
+            tx, ty = best_target
+
+        PASS_PLAN["target"] = (tx, ty)
         clearance = (
-            seg_dist(interceptor.x_m, interceptor.y_m, start_x, start_y, tx, ty)
+            seg_dist(interceptor.x_m, interceptor.y_m, passer.x_m, passer.y_m, tx, ty)
             if interceptor is not None
             else 3.0
         )
-        PASS_PLAN["target"] = (tx, ty)   # tell the striker where the pass will go
-        return tx, ty, clearance >= 0.50
+        return tx, ty, clearance >= 0.45
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         pid = config.controlled_robot_ids[0]
@@ -342,7 +439,7 @@ class PasserStrategy:
 
         # --- 2. PASS ---
         self.state.hold_steps += 1
-        tx, ty, lane_safe = self._pick_target(state)
+        tx, ty, lane_safe = self._pick_target(state, passer)
 
         px0, px1, py0, py1 = self.passer_area
         target_y = clamp(ty, py0 + POS_Y_MARGIN, py1 - POS_Y_MARGIN)
