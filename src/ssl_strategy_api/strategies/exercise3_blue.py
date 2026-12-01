@@ -26,10 +26,11 @@ TARGET_Y_MARGIN = 1.05
 POS_Y_MARGIN = 0.90
 MIN_PASS_SPEED = 3.8
 MAX_PASS_SPEED = 4.6
+MAX_PASS_SPEED = 4.6
 INTERCEPTOR_MIN_X = -1.5
 INTERCEPTOR_MAX_X = 1.5
 
-MIN_ALIGNED_STEPS = 6 # must be at least 6 to avoid shooting while still turning
+MIN_ALIGNED_STEPS = 1 # must be at least 6 to avoid shooting while still turning
 MIN_HOLD_STEPS_AIMED = 35 #onces aimed and after holding the ball for this many steps, shoot even if not aligned with striker
 MIN_HOLD_STEPS_FORCED = 50 #doesnt wait for alignment, just shoots after this many steps of holding the ball
 
@@ -195,12 +196,13 @@ class PasserStrategy:
         tx: float | None = None,
         y_margin: float = 0.85,
     ) -> bool:
-        """Return True if a kick stays clear of edges and reaches deep into striker_area."""
+        """Return True if the resultant kick (including robot velocity) stays clear and reaches striker_area."""
         if kick_speed_mps <= 0.0:
             return False
 
-        vx = kick_speed_mps * math.cos(heading_rad)
-        vy = kick_speed_mps * math.sin(heading_rad)
+        # Account for passer's linear velocity at the moment of the kick
+        vx = (passer.vx_mps or 0.0) + kick_speed_mps * math.cos(heading_rad)
+        vy = (passer.vy_mps or 0.0) + kick_speed_mps * math.sin(heading_rad)
         if vx <= 0.20:
             return False
 
@@ -243,7 +245,7 @@ class PasserStrategy:
     def _pick_target(self, state: WorldState) -> tuple[float, float, bool]:
         """Pick a target in striker_area on the opposite y-side of the interceptor relative to striker."""
         sx0, sx1, sy0, sy1 = self.striker_area
-        tx = clamp(sx0 + 0.85, sx0 + 0.50, sx1 - 0.45)
+        tx = clamp(sx0 + 0.85, sx0 + 0.50, sx1 - 0.6)
         min_ty = sy0 + TARGET_Y_MARGIN
         max_ty = sy1 - TARGET_Y_MARGIN
 
@@ -313,8 +315,8 @@ class PasserStrategy:
             reach = BALL_REACH_BEHIND_LINE
             ball_reachable = (px0 - reach <= ball.x_m <= px1 + reach) and (py0 - reach <= ball.y_m <= py1 + reach)
             edge = AREA_BRAKE_MARGIN + 0.01   # stay just inside the area, the dribbler reaches over the line
-            gx = clamp(ball.x_m, px0 + edge, px1 - edge) if ball_reachable else 0.5 * (px0 + px1)
-            gy = clamp(ball.y_m, py0 + edge, py1 - edge)
+            gx = clamp(ball.x_m, px0 + edge, px1 - edge) if ball_reachable else -2.0
+            gy = clamp(ball.y_m, py0 + edge, py1 - edge) if in_area else 0.0  # 0.0 (center y)
 
             dx, dy = gx - passer.x_m, gy - passer.y_m
             dist = math.hypot(dx, dy)
@@ -344,6 +346,7 @@ class PasserStrategy:
         # --- 2. PASS ---
         self.state.hold_steps += 1
         tx, ty, lane_safe = self._pick_target(state)
+        kick_spd = self._compute_pass_speed(state, passer, tx, ty)
 
         px0, px1, py0, py1 = self.passer_area
         target_y = clamp(ty, py0 + POS_Y_MARGIN, py1 - POS_Y_MARGIN)
@@ -354,37 +357,43 @@ class PasserStrategy:
         raw_angle = math.atan2(ty - passer.y_m, max(0.2, tx - passer.x_m))
         low_angle = abs(raw_angle) <= MAX_PASS_ANGLE
 
-        vx = clamp(2.6 * dx, -1.0, 2.0) if abs(dx) > 0.04 else 0.0
-        vy = clamp(3.0 * dy, -1.5, 1.5) if abs(dy) > 0.05 else 0.0
-
-        aim_angle = math.atan2(ty - passer.y_m, tx - passer.x_m)
-        aim_err = wrap_angle(aim_angle - passer.heading_rad)
-        # 1) Translate continuously toward (target_x, target_y) without waiting on heading
+        # 1) Translate continuously without stopping; counter-steer in opposite y-direction as aim locks in
         dist_to_pos = math.hypot(dx, dy)
-        if dist_to_pos < 0.05:
+        if dist_to_pos < 0.01:
             vx, vy = 0.0, 0.0
         else:
-            move_spd = clamp(3.2 * dist_to_pos, 0.25, MAX_MOVE_SPEED * 0.65)
-            # Gently ease translation only right before pulling the trigger so the ball isn't yanked off-line
-            if abs(aim_err) < 0.14 and lane_safe:
-                move_spd *= 0.35
+            move_spd = clamp(3.2 * (dist_to_pos), 0.45, MAX_MOVE_SPEED * 0.65)
             vx = move_spd * dx / dist_to_pos
-            vy = move_spd * dy / dist_to_pos
+            vy = (move_spd+1) * dy / dist_to_pos
+
+        # Counter-move in the opposite y-direction when close to shooting to straighten the pass trajectory
+        dx_t = tx - passer.x_m
+        dy_t = ty - passer.y_m
+        dist_t = max(math.hypot(dx_t, dy_t), 1e-6)
+        ux, uy = dx_t / dist_t, dy_t / dist_t
+
+        rvx = passer.vx_mps or 0.0
+        rvy = passer.vy_mps or 0.0
+        v_perp = rvx * uy - rvy * ux
+        lead_offset = math.asin(clamp(v_perp / max(kick_spd, 1e-6), -0.6, 0.6))
+        aim_angle = math.atan2(dy_t, dx_t) + lead_offset
+        aim_err = wrap_angle(aim_angle - passer.heading_rad)
+
+        in_safe_y = (py0 + POS_Y_MARGIN) <= passer.y_m <= (py1 - POS_Y_MARGIN)
+
+        if abs(aim_err) < 0.25 and lane_safe and in_safe_y:
+            # Sweep in opposite y-direction of the target while keeping forward momentum
+            vy = -math.copysign(0.85, dy_t) if abs(dy_t) > 0.10 else 0.0
+            vx = clamp(vx, 0.4, 1.8)
 
         vx, vy = guard_area(passer.x_m, passer.y_m, vx, vy, self.passer_area)
-        turn = clamp(5.5 * aim_err, -MAX_TURN_SPEED, MAX_TURN_SPEED)
+        turn = clamp(6.0 * aim_err, -MAX_TURN_SPEED, MAX_TURN_SPEED)
 
-        if low_angle and abs(aim_err) < 0.20:
-            vx *= 0.25
-            vy *= 0.25
-
-        vx, vy = guard_area(passer.x_m, passer.y_m, vx, vy, self.passer_area)
-
-        aimed = abs(aim_err) <= 0.08
+        aimed = abs(aim_err) <= 0.09
         self.state.aligned_steps = (
             self.state.aligned_steps + 1 if (has_ball and aimed and low_angle) else 0
         )
-        near_right_edge = abs(target_x - passer.x_m) <= 0.15
+        near_right_edge = abs(target_x - passer.x_m) <= 0.6
 
         ready_to_shoot = (
             self.state.aligned_steps >= MIN_ALIGNED_STEPS and low_angle and near_right_edge
@@ -395,16 +404,15 @@ class PasserStrategy:
             and ready_to_shoot
             and (lane_safe or self.state.hold_steps >= MIN_HOLD_STEPS_FORCED)
         ):
-            kick_spd = self._compute_pass_speed(state, passer, tx, ty)
             if self._kick_reaches_striker_area(passer, kick_spd, passer.heading_rad, tx=tx):
                 self.state.phase = "APPROACH"
                 self.state.aligned_steps = 0
                 self.state.hold_steps = 0
                 return {
                     pid: RobotIntent(
-                        vx_mps=0.0,
-                        vy_mps=0.0,
-                        angular_velocity_rad_s=0.0,
+                        vx_mps=vx,
+                        vy_mps=vy,
+                        angular_velocity_rad_s=turn,
                         dribbler=False,
                         kick_speed_mps=kick_spd,
                     )
