@@ -11,6 +11,9 @@ STRIKER_ID = 1
 PASSER_AREA_LEFT = -3.5
 PASSER_AREA_RIGHT = -1.5
 
+INTERCEPTOR_AREA_LEFT = -1.5
+INTERCEPTOR_AREA_RIGHT = 1.5
+
 STRIKER_AREA_LEFT = 1.5
 STRIKER_AREA_RIGHT = 3.5
 
@@ -20,7 +23,7 @@ STRIKER_AREA = (STRIKER_AREA_LEFT, STRIKER_AREA_RIGHT, -3.0, 3.0)
 FIELD_HALF_WIDTH = 3.0
 
 MAX_MOVE_SPEED = 5.0
-MAX_TURN_SPEED = 3.8
+MAX_TURN_SPEED = 3.0
 MAX_PASS_ANGLE = 0.48
 TARGET_Y_MARGIN = 1.05
 POS_Y_MARGIN = 0.90
@@ -42,18 +45,46 @@ STRIKER_AIM_TOL = 0.10
 STRIKER_AIM_STEPS = 4
 goal_x = 4.5
 
+CANDIDATE_TARGETS: list[tuple[float, float]] = [
+    # Front-mid pocket (x = 2.1)
+    (2.1, -1.6),
+    (2.1, -1.25),
+    (2.1, -0.9),
+    (2.1, -0.55),
+    (2.1, -0.25),
+    (2.1,  0.0),
+    (2.1,  0.25),
+    (2.1,  0.55),
+    (2.1,  0.9),
+    (2.1,  1.25),
+    (2.1,  1.6),
+    # Mid-deep pocket (x = 2.65)
+    (2.65, -1.6),
+    (2.65, -1.25),
+    (2.65, -0.9),
+    (2.65, -0.55),
+    (2.65, -0.25),
+    (2.65,  0.0),
+    (2.65,  0.25),
+    (2.65,  0.55),
+    (2.65,  0.9),
+    (2.65,  1.25),
+    (2.65,  1.6),
+]
+
 @dataclass
 class ExecState:
     phase: str = "APPROACH"  # "APPROACH" -> get ball, "PASS" -> reposition, aim & kick
     aligned_steps: int = 0
     hold_steps: int = 0
-    prev_ball: tuple[float, float] | None = None
+    last_target: tuple[float, float] | None = None
 
     def reset(self) -> None:
         self.phase = "APPROACH"
         self.aligned_steps = 0
         self.hold_steps = 0
         self.prev_ball = None
+        self.last_target = None  # Reset last_target when resetting the state
 
 
 def clamp(val: float, low: float, high: float) -> float:
@@ -83,7 +114,7 @@ def guard_area(
     vx: float,
     vy: float,
     area: tuple[float, float, float, float],
-    margin: float = 0.25,
+    margin: float = 0.1,
     push: float = 1.2,
 ) -> tuple[float, float]:
     """Keep (x, y) inside `area` using a single inner margin and a recovery push if outside."""
@@ -202,40 +233,120 @@ class PasserStrategy:
             sy0 + y_margin * 0.75
         ) <= y_at_back <= (sy1 - y_margin * 0.75)
 
-    def _pick_target(self, state: WorldState) -> tuple[float, float, bool]:
-        """Pick a target in striker_area on the opposite y-side of the interceptor relative to striker."""
+    def _score_target(
+        self,
+        state: WorldState,
+        passer,
+        tx: float,
+        ty: float,
+        kick_spd: float,
+        prev_target: tuple[float, float] | None,
+    ) -> float:
         sx0, sx1, sy0, sy1 = self.striker_area
-        tx = clamp(sx0 + 0.85, sx0 + 0.50, sx1 - 0.45)
-        min_ty = sy0 + TARGET_Y_MARGIN
-        max_ty = sy1 - TARGET_Y_MARGIN
-
         striker = state.robots_blue.get(STRIKER_ID)
-        ball = state.ball
         interceptor = state.robots_yellow.get(1)
 
-        if interceptor is not None and striker is not None:
-            # Interceptor below striker -> shoot above (+y); interceptor above -> shoot below (-y)
-            ty = max_ty if interceptor.y_m < striker.y_m else min_ty
-        elif interceptor is not None:
-            ty = min_ty if interceptor.y_m >= 0.0 else max_ty
+        dist_pass = math.hypot(tx - passer.x_m, ty - passer.y_m)
+        # estimated time for ball to reach target
+        t_ball = dist_pass / max(kick_spd, 0.5) # no division by zero
+
+        # 1. Lane clearance: check interceptor now and after t_ball
+        d_lane = 3.0 # default wide clreance
+        if interceptor is not None:
+            ix, iy = interceptor.x_m, interceptor.y_m
+            # interceptor velocity
+            ivx = getattr(interceptor, "vx_mps", 0.0) or 0.0
+            ivy = getattr(interceptor, "vy_mps", 0.0) or 0.0
+            ix_pred = clamp(ix + ivx * t_ball, INTERCEPTOR_MIN_X + 0.25, INTERCEPTOR_MAX_X - 0.25)
+            iy_pred = clamp(iy + ivy * t_ball, -3.0 + 0.25, 3.0 - 0.25)
+
+            #current distance from interceptor to line from passer to target
+            d_now = seg_dist(ix, iy, passer.x_m, passer.y_m, tx, ty)
+            #predicted distance from interceptor to line from passer to target after t_ball
+            d_pred = seg_dist(ix_pred, iy_pred, passer.x_m, passer.y_m, tx, ty)
+            #use tightest clearance of the two
+            d_lane = min(d_now, d_pred)
+
+        # 0.0 when <= 0.35 m clearance, 1.0 when >= 1.25 m clearance
+        s_lane = clamp((d_lane - 0.35) / (1.25 - 0.35), 0.0, 1.0) #normalized score for lane clearance
+
+        # 2. Striker reachability: can striker get near (tx, ty) in ~t_ball?
+        if striker is not None:
+            svx = getattr(striker, "vx_mps", 0.0) or 0.0
+            svy = getattr(striker, "vy_mps", 0.0) or 0.0
+            # Predict striker's position after half the ball travel time, then clamp to striker_area
+            sx_pred = clamp(striker.x_m + 0.5 * svx * t_ball, sx0 + 0.30, sx1 - 0.25)
+            sy_pred = clamp(striker.y_m + 0.5 * svy * t_ball, sy0 + 0.35, sy1 - 0.35)
+
+            striker_dist = math.hypot(tx - sx_pred, ty - sy_pred)
+            # minimum time for striker to reach target at max speed
+            t_striker = striker_dist / MAX_STRIKER_SPEED
+            # if positive the striker is too late
+            dt_slack = t_striker - t_ball
+            # score 1.0 if on time 
+            s_reach = 1.0 if dt_slack <= 0.0 else clamp(1.0 - dt_slack / 0.65, 0.0, 1.0)
         else:
-            ty = striker.y_m if striker is not None else 0.0
+            s_reach = 0.5
 
-        ty = clamp(ty, min_ty, max_ty)
+        # 3. Pass angle comfort relative to MAX_PASS_ANGLE
+        pass_angle = abs(math.atan2(ty - passer.y_m, max(0.1, tx - passer.x_m)))
+        if pass_angle <= MAX_PASS_ANGLE:
+            # linear decay from 1.0 to 0.35 as pass_angle goes from 0 to MAX_PASS_ANGLE
+            s_angle = 1.0 - 0.35 * (pass_angle / MAX_PASS_ANGLE)
+        else:
+            # penalty for exceeding MAX_PASS_ANGLE, decaying to 0.0 at 1.2 * MAX_PASS_ANGLE
+            s_angle = max(0.0, 0.35 - 1.2 * (pass_angle - MAX_PASS_ANGLE))
 
-        start_x = (
-            ball.x_m
-            if ball is not None
-            else 0.5 * (self.passer_area[0] + self.passer_area[1])
+        # 4. Target position quality: slightly favor center/mid lanes over far edges
+        mid_y = 0.5 * (sy0 + sy1) #mid of striker area
+        half_span = max(0.5, 0.5 * (sy1 - sy0) - TARGET_Y_MARGIN)
+        s_pos = clamp(1.0 - 0.35 * (abs(ty - mid_y) / half_span), 0.25, 1.0)
+
+        # 5. Stickiness bonus so denser y points don't cause rapid target jitter
+        s_sticky = 0.0
+        if prev_target is not None:
+            if math.hypot(tx - prev_target[0], ty - prev_target[1]) <= 0.40:
+                s_sticky = 0.04
+
+        return (
+            0.5 * s_lane
+            + 0.25 * s_reach
+            + 0.15 * s_angle
+            + 0.10 * s_pos
+            + s_sticky
         )
-        start_y = ball.y_m if ball is not None else ty
-        #check how close the interceptor is to the line from passer to target
-        clearance = (
-            seg_dist(interceptor.x_m, interceptor.y_m, start_x, start_y, tx, ty)
-            if interceptor is not None
-            else 3.0
-        )
-        return tx, ty, clearance >= 0.50
+    
+    def _pick_target(self, state: WorldState) -> tuple[float, float, bool]:
+        pid = getattr(self, "_current_pid", PASSER_ID)
+        passer = state.robots_blue.get(pid)
+        if passer is None:
+            return 2.3, 0.0, False
+
+        best_target = CANDIDATE_TARGETS[0]
+        best_score = float("-inf")
+        best_lane_safe = False
+
+        for tx, ty in CANDIDATE_TARGETS:
+            kick_spd = self._compute_pass_speed(state, passer, tx, ty)
+            score = self._score_target(
+                state,
+                passer,
+                tx,
+                ty,
+                kick_spd,
+                self.state.last_target,
+            )
+            pass_angle = abs(math.atan2(ty - passer.y_m, max(0.1, tx - passer.x_m)))
+            lane_safe = (score >= 0.45) and (pass_angle <= MAX_PASS_ANGLE)
+
+            if score > best_score:
+                best_score = score
+                best_target = (tx, ty)
+                best_lane_safe = lane_safe
+
+        self.state.last_target = best_target
+        print(f"Best target: {best_target}, lane_safe: {best_lane_safe}, score: {best_score:.3f}")
+        return best_target[0], best_target[1], best_lane_safe
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         pid = config.controlled_robot_ids[0]
@@ -268,37 +379,39 @@ class PasserStrategy:
             self.state.aligned_steps = 0
             self.state.hold_steps = 0
 
+
         # --- 1. APPROACH ---
         if self.state.phase == "APPROACH":
-            px0, px1, py0, py1 = self.passer_area
-            in_area = (px0 <= ball.x_m <= px1) and (py0 <= ball.y_m <= py1)
-            gx = clamp(ball.x_m, px0, px1) if in_area else 0.5 * (px0 + px1)
-            gy = clamp(ball.y_m, py0, py1)
+            x0, x1, y0, y1 = self.passer_area
+            in_area = (x0 <= ball.x_m <= x1) and (y0 <= ball.y_m <= y1)
+            gx = clamp(ball.x_m, x0, x1) if in_area else 0.5 * (x0 + x1)
+            gy = clamp(ball.y_m, y0, y1)
 
-            dx, dy = gx - passer.x_m, gy - passer.y_m
-            dist = math.hypot(dx, dy)
-            spd = 0.0 if dist < 0.05 else clamp(3.8 * dist, 0.35, MAX_MOVE_SPEED)
-            vx, vy = (spd * dx / dist, spd * dy / dist) if dist >= 0.05 else (0.0, 0.0)
+            dx = gx - passer.x_m
+            dy = gy - passer.y_m
+            distance = math.hypot(dx, dy)
+
+            if distance < 1e-4:
+                vx, vy = 0.0, 0.0
+            else:
+                speed_approach = min(2.0, max(0.3, 4.0 * distance))
+                vx = speed_approach * dx / distance
+                vy = speed_approach * dy / distance
+
             vx, vy = guard_area(passer.x_m, passer.y_m, vx, vy, self.passer_area)
 
-            turn = clamp(
-                4.5
-                * wrap_angle(
-                    math.atan2(ball.y_m - passer.y_m, ball.x_m - passer.x_m)
-                    - passer.heading_rad
-                ),
-                -MAX_TURN_SPEED,
-                MAX_TURN_SPEED,
+            target_angle = math.atan2(ball.y_m - passer.y_m, ball.x_m - passer.x_m)
+            angle_error = wrap_angle(target_angle - passer.heading_rad)
+            turn = clamp(4.0 * angle_error, -3.0, 3.0)
+
+            intent = RobotIntent(
+                vx_mps=vx,
+                vy_mps=vy,
+                angular_velocity_rad_s=turn,
+                dribbler=distance < 0.3 or bool(passer.infrared),
+                kick_speed_mps=0.0,
             )
-            return {
-                pid: RobotIntent(
-                    vx_mps=vx,
-                    vy_mps=vy,
-                    angular_velocity_rad_s=turn,
-                    dribbler=True,
-                    kick_speed_mps=0.0,
-                )
-            }
+            return {pid: intent}
 
         # --- 2. PASS ---
         self.state.hold_steps += 1
@@ -469,7 +582,7 @@ class StrikerStrategy:
                 else:
                 # Pass has already been attempted and is no longer a fast incoming shot -> approach/recover
                     self.phase = "MOVE_TO_FREE_AREA" 
-        print(f"Striker phase: {self.phase}, has_ball: {has_ball}, ball_in_striker_area: {ball_in_striker_area}, pass_shot_incoming: {pass_shot_incoming}")
+        #print(f"Striker phase: {self.phase}, has_ball: {has_ball}, ball_in_striker_area: {ball_in_striker_area}, pass_shot_incoming: {pass_shot_incoming}")
 
         self.aim_steps = 0
 
