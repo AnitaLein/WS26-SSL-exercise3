@@ -84,3 +84,14 @@
     fake_dribble    |  100 |   93.0% |    7.0% |    0.0% |    0 |     0 |  1.75s
     lead_pass       |  100 |   63.0% |   17.0% |   20.0% |    0 |     0 |  1.87s
     endurance_60s   |  142 |   43.0% |   31.7% |   20.4% |    1 |     0 |    -  
+
+# fifth test: drive towards slow balls, dribbler on
+
+    results:
+    Scenario        |    N | Intrcpt | Deflect | Through |  OoA | Crash |  Avg T
+    ----------------------------------------------------------------------------
+    straight        |  100 |  100.0% |    0.0% |    0.0% |    0 |     0 |  1.85s
+    diagonal        |  100 |  100.0% |    0.0% |    0.0% |    0 |     0 |  1.93s
+    fake_dribble    |  100 |  100.0% |    0.0% |    0.0% |    0 |     0 |  1.70s
+    lead_pass       |  100 |   90.0% |    0.0% |   10.0% |    0 |     0 |  1.84s
+    endurance_60s   |  163 |   71.2% |    2.5% |   26.4% |    0 |     0 |    -  

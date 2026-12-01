@@ -1,7 +1,7 @@
 """Automated benchmark suite for Yellow 1 (InterceptorStrategy) in Exercise 3.
 
 Usage:
-    python -m ssl_strategy_api.training.run_test_interceptor [OPTIONS]
+    python -m ssl_strategy_api.testing.run_test_interceptor [OPTIONS]
 
 Options:
     --scenario {all,straight,diagonal,fake_dribble,lead_pass,endurance_60s}
@@ -33,13 +33,13 @@ Output Metrics:
 
 Examples:
     # Full headless benchmark (100 trials per scenario)
-    python -m ssl_strategy_api.training.run_test_interceptor --scenario all --episodes 100
+    python -m ssl_strategy_api.testing.run_test_interceptor --scenario all --episodes 100
 
     # Watch 3 diagonal pass trials live
-    python -m ssl_strategy_api.training.run_test_interceptor --scenario diagonal --episodes 3 --render
+    python -m ssl_strategy_api.testing.run_test_interceptor --scenario diagonal --episodes 3 --render
 
     # Run 1 endurance match with custom seed
-    python -m ssl_strategy_api.training.run_test_interceptor --scenario endurance_60s --episodes 1 --seed 100 --render
+    python -m ssl_strategy_api.testing.run_test_interceptor --scenario endurance_60s --episodes 1 --seed 100 --render
 """
 
 from __future__ import annotations
