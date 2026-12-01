@@ -5,3 +5,7 @@ Goals: 25; blue team fouls: 0; yellow team fouls: 0; blue out of area: 9; yellow
 with 600s:
 with OPUS fixing and not improved goalie:
 Goals: 15; blue team fouls: 0; yellow team fouls: 0; blue out of area: 2; yellow out of area: 0; interceptions: 73; own goals: 0; out of bounds: 48; stationary: 3
+
+with 600s:
+with OPUS fixing and improved goalie:
+Goals: 39; blue team fouls: 0; yellow team fouls: 0; blue out of area: 17; yellow out of area: 1; interceptions: 43; own goals: 0; out of bounds: 27; stationary: 3
